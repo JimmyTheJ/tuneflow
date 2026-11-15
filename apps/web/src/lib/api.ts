@@ -235,6 +235,10 @@ export const api = {
     id: number,
     payload: { name?: string; description?: string; visibility?: "private" | "household" },
   ) => request<Playlist>(`/api/playlists/${id}`, { method: "PATCH", body: payload }),
+  linkPlaylistTrack: (playlistId: number, trackId: number, track: Track) =>
+    request<PlaylistDetail["tracks"][number]>(`/api/playlists/${playlistId}/tracks/${trackId}`, {
+      method: "PATCH", body: track,
+    }),
   removePlaylistTrack: (playlistId: number, trackId: number) =>
     request<void>(`/api/playlists/${playlistId}/tracks/${trackId}`, { method: "DELETE" }),
   reorderPlaylistTracks: (playlistId: number, trackIds: number[]) =>

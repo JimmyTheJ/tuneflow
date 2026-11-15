@@ -1,10 +1,11 @@
-import { GripVertical, Play, Trash2, X } from "lucide-react";
-import { useCallback, useEffect, useState, type DragEvent } from "react";
+import { ArrowLeft, GripVertical, Link, MoreHorizontal, Play, Shuffle, Trash2, X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { EditablePlaylistTitle } from "@/components/EditablePlaylistTitle";
 import { EqBulkWarningModal } from "@/components/EqBulkWarningModal";
 import { EqProfilePickerModal } from "@/components/EqProfilePickerModal";
+import { PlaylistMatchDialog } from "@/components/PlaylistMatchDialog";
 import { PlaylistDownloadButton } from "@/components/PlaylistDownloadButton";
 import { TrackRow } from "@/components/TrackRow";
 import { TrackThumb } from "@/components/TrackThumb";
@@ -16,11 +17,20 @@ import { cn } from "@/lib/cn";
 import { asTrackRow, isPlayablePlaylistTrack, playablePlaylistTracks } from "@/lib/playlistUtils";
 import { useEqStore } from "@/stores/eqStore";
 import { usePlayerStore } from "@/stores/playerStore";
-import type { PlaylistDetail } from "@/types";
+import type { PlaylistDetail, PlaylistTrack } from "@/types";
 
 export function PlaylistPage() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
+  const optionsMenu = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    const close = (event: PointerEvent) => {
+      if (event.target instanceof Node && !optionsMenu.current?.contains(event.target)) optionsMenu.current?.removeAttribute("open");
+    };
+    document.addEventListener("pointerdown", close);
+    return () => document.removeEventListener("pointerdown", close);
+  }, []);
+  const [matchTrack, setMatchTrack] = useState<PlaylistTrack | null>(null);
   const [playlist, setPlaylist] = useState<PlaylistDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [draggedIndex, setDraggedIndex] = useState<number | null>(null);
@@ -71,10 +81,10 @@ export function PlaylistPage() {
   };
 
   const handleVisibility = async (visibility: "private" | "household") => {
-    if (!playlist || playlist.is_owner === false) return;
+    if (!playlist || !(playlist.can_manage ?? playlist.is_owner !== false)) return;
     try {
-      const updated = await api.updatePlaylist(playlist.id, { visibility });
-      setPlaylist({ ...playlist, visibility: updated.visibility });
+      await api.updatePlaylist(playlist.id, { visibility });
+      await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not update visibility");
     }
@@ -193,10 +203,22 @@ export function PlaylistPage() {
   const playable = playablePlaylistTracks(playlist.tracks);
   const unmatchedCount = playlist.match_summary?.unmatched ?? playlist.tracks.filter((t) => !isPlayablePlaylistTrack(t)).length;
   const isOwner = playlist.is_owner !== false;
+  const canManage = playlist.can_manage ?? isOwner;
   const playAll = () => {
     if (playable.length === 0) return;
     void playTrack(playable[0], playable, {
-      queueSource: { type: "playlist", id: playlist.id },
+      queueSource: { type: "playlist", id: playlist.id }, ordered: true,
+    });
+  };
+
+  const shufflePlay = () => {
+    const shuffled = [...playable];
+    for (let i = shuffled.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+    }
+    if (shuffled.length) void playTrack(shuffled[0], shuffled, {
+      queueSource: { type: "playlist", id: playlist.id }, ordered: true,
     });
   };
 
@@ -205,7 +227,8 @@ export function PlaylistPage() {
 
   return (
     <div className="space-y-6">
-      <div className="relative -mx-4 -mt-6 overflow-hidden rounded-b-2xl md:-mx-8 md:-mt-8">
+      <IconButton label="Back to library" onClick={() => navigate("/library")}><ArrowLeft className="size-5" /></IconButton>
+      <div className="relative -mx-4 -mt-6 rounded-b-2xl md:-mx-8 md:-mt-8">
         <div className="absolute inset-0 bg-gradient-to-b from-accent-dim/80 via-elevated to-base" />
         <div className="relative flex flex-col gap-6 px-4 py-10 sm:flex-row sm:items-end md:px-8">
           {coverId ? (
@@ -223,7 +246,7 @@ export function PlaylistPage() {
             </p>
             <EditablePlaylistTitle
               name={playlist.name}
-              readOnly={!isOwner}
+              readOnly={!canManage}
               onSave={handleRename}
             />
             <p className="m-0 text-sm text-text-secondary">
@@ -237,73 +260,27 @@ export function PlaylistPage() {
                 className="!rounded-full gap-2"
               >
                 <Play className="size-5 fill-current" />
-                Play
+                Play all
               </Button>
-              <PlaylistDownloadButton playlist={playlist} disabled={!isOwner} />
-              {isOwner ? (
-                <>
-                  <Button
-                    variant={playlist.visibility === "private" ? "secondary" : "ghost"}
-                    size="lg"
-                    className="!rounded-full"
-                    onClick={() => void handleVisibility("private")}
-                  >
-                    Private
-                  </Button>
-                  <Button
-                    variant={playlist.visibility === "household" ? "secondary" : "ghost"}
-                    size="lg"
-                    className="!rounded-full"
-                    onClick={() => void handleVisibility("household")}
-                  >
-                    Household
-                  </Button>
-                </>
-              ) : (
-                <Button
-                  variant="secondary"
-                  size="lg"
-                  className="!rounded-full"
-                  disabled={copyBusy}
-                  onClick={() => void handleCopy()}
-                >
-                  {copyBusy ? "Saving…" : "Save a copy"}
-                </Button>
-              )}
-              {isOwner ? (
-                <>
-              <Button variant="secondary" size="lg" className="!rounded-full" onClick={() => setEqPickerOpen(true)}>
-                {playlistEqProfile ? `EQ: ${playlistEqProfile.name}` : "Assign playlist EQ"}
-              </Button>
-              <Button
-                variant="ghost"
-                size="lg"
-                className="!rounded-full"
-                disabled={!playlistEqProfile || playlist.tracks.length === 0}
-                onClick={() => setApplyWarningOpen(true)}
-              >
-                Apply playlist EQ to every track
-              </Button>
-              <Button
-                variant="ghost"
-                size="lg"
-                className="!rounded-full text-danger-fg"
-                disabled={playlist.tracks.length === 0}
-                onClick={() => setClearWarningOpen(true)}
-              >
-                Clear all track EQs
-              </Button>
-              <Button
-                variant="ghost"
-                size="lg"
-                className="!rounded-full gap-2 text-danger-fg"
-                onClick={() => setDeleteWarningOpen(true)}
-              >
-                <Trash2 className="size-4" />
-                Delete playlist
-              </Button>
-                </>
-              ) : null}
+              <IconButton label="Shuffle playlist" disabled={playable.length === 0} onClick={shufflePlay}><Shuffle className="size-5" /></IconButton>
+              <PlaylistDownloadButton playlist={playlist} />
+              <details ref={optionsMenu} className="relative" onKeyDown={event => { if (event.key === "Escape") event.currentTarget.removeAttribute("open"); }}>
+                <summary aria-label="Playlist options" className="cursor-pointer list-none rounded-full p-3 hover:bg-highlight"><MoreHorizontal className="size-5" /></summary>
+                <div className="absolute right-0 z-30 mt-2 flex w-72 flex-col rounded-xl border border-border bg-elevated p-2 shadow-elevated" onClick={event => {
+                  if ((event.target as HTMLElement).closest("button")) event.currentTarget.closest("details")?.removeAttribute("open");
+                }}>
+                  {canManage && <>
+                    <Button variant="ghost" onClick={() => void handleVisibility(playlist.visibility === "household" ? "private" : "household")}>
+                      {playlist.visibility === "household" ? "Move to personal playlists" : "Move to family playlists"}
+                    </Button>
+                    <Button variant="ghost" onClick={() => setEqPickerOpen(true)}>{playlistEqProfile ? `EQ: ${playlistEqProfile.name}` : "Assign playlist EQ"}</Button>
+                    <Button variant="ghost" disabled={!playlistEqProfile || playlist.tracks.length === 0} onClick={() => setApplyWarningOpen(true)}>Apply EQ to every track</Button>
+                    <Button variant="ghost" disabled={playlist.tracks.length === 0} onClick={() => setClearWarningOpen(true)}>Clear all track EQs</Button>
+                    <Button variant="ghost" className="gap-2 text-danger-fg" onClick={() => setDeleteWarningOpen(true)}><Trash2 className="size-4" />Delete playlist</Button>
+                  </>}
+                  {!isOwner && <Button variant="ghost" disabled={copyBusy} onClick={() => void handleCopy()}>{copyBusy ? "Saving…" : "Save a personal copy"}</Button>}
+                </div>
+              </details>
             </div>
             {unmatchedCount > 0 ? (
               <p className="mt-3 mb-0 text-sm text-text-secondary">
@@ -344,7 +321,7 @@ export function PlaylistPage() {
               onDragLeave={() => setDropTargetIndex(null)}
               onDrop={(event) => handleDrop(event, index)}
             >
-              {isOwner ? (
+              {canManage ? (
               <button
                 type="button"
                 className="cursor-grab touch-none px-1 py-2 text-text-muted hover:text-text active:cursor-grabbing"
@@ -368,7 +345,7 @@ export function PlaylistPage() {
                       ? undefined
                       : track.match_status === "pending"
                         ? "Matching…"
-                        : "No YouTube match"
+                        : "No playable match"
                   }
                   onClick={
                     isPlayablePlaylistTrack(track)
@@ -380,15 +357,18 @@ export function PlaylistPage() {
                   }
                 />
               </div>
-              {isOwner ? (
+              {canManage ? (
+              <>
+              <IconButton label={`Choose playable match for ${track.title}`} size="sm" onClick={() => setMatchTrack(track)}><Link className="size-4" /></IconButton>
               <IconButton
                 label={`Remove ${track.title} from playlist`}
                 size="sm"
-                className="opacity-0 group-hover:opacity-100"
+                className="sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100"
                 onClick={() => void handleRemoveTrack(track.id)}
               >
                 <X className="size-3.5" />
               </IconButton>
+              </>
               ) : (
                 <div className="w-8" />
               )}
@@ -397,6 +377,7 @@ export function PlaylistPage() {
         })}
       </div>
 
+      {matchTrack && <PlaylistMatchDialog key={matchTrack.id} playlistId={playlist.id} track={matchTrack} onClose={() => setMatchTrack(null)} onLinked={load} />}
       <EqProfilePickerModal
         visible={eqPickerOpen}
         title="Assign EQ to playlist"

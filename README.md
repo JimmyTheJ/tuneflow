@@ -77,8 +77,26 @@ The Android artist and album screens page their results; playback loads the
 complete queue only when requested. If Android says the server is too old for
 artist search, rebuild and restart `tuneflow-api` from the current checkout.
 Tracks with an album name but no Jellyfin album ID are grouped by name and
-album artist. Android resolves YouTube audio before starting Media3 playback;
-an upstream extraction failure is shown directly in the app.
+album artist. Android resolves individually selected YouTube recordings before starting playback.
+Play All installs the entire selection immediately and buffers its first track in
+place, keeping the remaining queue available if that recording fails.
+
+Playlist pages on Android and web provide direct Play All and Shuffle controls.
+Shuffle plays every available recording once in a random order without changing
+saved playlist order. Move between personal and family playlists, delete, and
+other secondary actions are in **Playlist options** (⋯). The web library supports
+Spotify import and family playlists; owners and family administrators can manage
+shared playlists. Other family members can save a personal copy.
+
+Partially matched Spotify imports keep their unmatched songs in the track list.
+On Android, open a song's options and choose **Choose playable match**; on web,
+use the link icon next to a song. Search Jellyfin or YouTube and select a recording.
+The imported song name, position, and Spotify identity are preserved. You can also
+correct an existing match the same way.
+
+Android's compact progress bar is read-only by default. Open Now Playing to seek,
+or enable **Allow seeking in compact player** in Settings. This preference is
+saved on the device.
 
 Android's expanded Now Playing panel scrolls into two upcoming queues. Explicit
 requests (**Play next** or **Add to your queue**) play before the remaining

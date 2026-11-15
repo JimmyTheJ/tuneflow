@@ -47,10 +47,35 @@ class QueueIntegrationTest {
                 if (done) return
                 Thread.sleep(50)
             }
-            fail(message)
+            var detail = ""
+            instrumentation.runOnMainSync { detail = "count=${player.mediaItemCount}, current=${player.currentMediaItem?.mediaId}, state=${player.playbackState}, error=${player.playerError}" }
+            fail("$message: $detail")
         }
         fun ids() = (0 until player.mediaItemCount).map { player.getMediaItemAt(it).mediaId.removePrefix("jf_") }
         try {
+            // An uncached first recording may fail, but Play All must still install its context.
+            lateinit var selection: com.google.common.util.concurrent.ListenableFuture<androidx.media3.session.SessionResult>
+            instrumentation.runOnMainSync {
+                player.stop(); player.clearMediaItems(); player.repeatMode = Player.REPEAT_MODE_OFF
+            }
+            instrumentation.waitForIdleSync()
+            instrumentation.runOnMainSync {
+                val missing = MediaItem.Builder().setMediaId("uncached-first")
+                    .setUri(android.net.Uri.fromFile(File(context.cacheDir, "missing-${System.nanoTime()}.wav"))).build()
+                val args = android.os.Bundle().apply {
+                    putBundle("selected", PlaybackQueue.tagged(missing, PlaybackQueue.CONTEXT, "Test playlist").toBundleIncludeLocalConfiguration())
+                    putBinder("background", androidx.media3.common.BundleListRetriever(listOf(item("B"), item("C")).map { it.toBundleIncludeLocalConfiguration() }))
+                }
+                selection = player.sendCustomCommand(androidx.media3.session.SessionCommand(PlaybackService.SELECT, android.os.Bundle.EMPTY), args)
+            }
+            assertEquals(androidx.media3.session.SessionResult.RESULT_SUCCESS, selection.get(10, TimeUnit.SECONDS).resultCode)
+            waitFor("Uncached first track must retain the whole playlist") { player.mediaItemCount == 3 }
+            waitFor("Missing first recording should report a playback error") { player.playerError != null }
+            instrumentation.runOnMainSync {
+                assertEquals(listOf("uncached-first", "B", "C"), ids())
+                player.seekToNextMediaItem(); player.prepare(); player.play()
+            }
+            waitFor("The remaining playlist should be playable after a failed first recording") { player.isPlaying && player.currentMediaItem?.mediaId == "jf_B" }
             instrumentation.runOnMainSync {
                 player.stop(); player.clearMediaItems(); player.repeatMode = Player.REPEAT_MODE_OFF
                 player.setMediaItems(listOf(item("A"), item("B"), item("C")))

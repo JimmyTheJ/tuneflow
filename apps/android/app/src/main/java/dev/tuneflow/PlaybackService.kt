@@ -47,7 +47,8 @@ class PlaybackService : MediaSessionService() {
         val selected = args.getBundle("selected")?.let(MediaItem::fromBundle)
             ?: return Futures.immediateFuture(SessionResult(SessionError.ERROR_BAD_VALUE))
         val background = args.getBinder("background")?.let(BundleListRetriever::getList)?.map(MediaItem::fromBundle)
-        if (selected.mediaId.startsWith("jf_")) {
+        // Play All owns a visible queue even while the first recording buffers or fails.
+        if (background != null || selected.mediaId.startsWith("jf_")) {
             PlaybackQueue.start(player, selected, background)
             return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
         }

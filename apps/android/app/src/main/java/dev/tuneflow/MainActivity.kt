@@ -150,7 +150,7 @@ class MainActivity : Activity() {
     }
     private fun rounded(color: Int = surface, radius: Int = 14) = GradientDrawable().apply { setColor(color); cornerRadius = dp(radius).toFloat() }
     private fun iconButton(symbol: String, description: String, run: () -> Unit) = TextView(this).apply {
-        text = symbol; contentDescription = description; textSize = 27f; gravity = Gravity.CENTER; setTextColor(Color.WHITE); setOnClickListener { run() }
+        text = symbol; contentDescription = description; textSize = 27f; isFocusable = true; gravity = Gravity.CENTER; setTextColor(Color.WHITE); setOnClickListener { run() }
     }
     private fun text(value: String, size: Float = 16f, color: Int = Color.WHITE) = TextView(this).apply {
         text = value; textSize = size; setTextColor(color); setPadding(0, dp(5), 0, dp(5))
@@ -307,7 +307,9 @@ class MainActivity : Activity() {
         playingTitle?.setOnClickListener { nowPlaying() }
         footer.addView(card, LinearLayout.LayoutParams(-1, dp(58)).apply { leftMargin = dp(8); rightMargin = dp(8) })
         progress = SeekBar(this).also { slider ->
+            slider.contentDescription = "Compact track progress"
             slider.max = 1000; slider.setPadding(dp(8), 0, dp(8), 0)
+            slider.isEnabled = session.compactSeeking
             slider.setOnSeekBarChangeListener(seekListener())
             footer.addView(slider, LinearLayout.LayoutParams(-1, dp(14)))
         }
@@ -393,7 +395,7 @@ class MainActivity : Activity() {
         sheetTitle = text("", 24f).apply { setTypeface(null, Typeface.BOLD); setOnClickListener { p.currentMediaItem?.let { trackInfo(trackFromItem(it)) } } }
         sheetArtist = text("", 15f, secondary)
         player.addView(sheetTitle); player.addView(sheetArtist)
-        sheetProgress = SeekBar(this).apply { max = 1000; setOnSeekBarChangeListener(seekListener()) }
+        sheetProgress = SeekBar(this).apply { contentDescription = "Seek in track"; max = 1000; setOnSeekBarChangeListener(seekListener()) }
         player.addView(sheetProgress)
         val times = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         sheetElapsed = text("0:00", 12f, secondary); sheetDuration = text("0:00", 12f, secondary)
@@ -476,7 +478,7 @@ class MainActivity : Activity() {
             results.addView(text("Results for “$resultQuery”", 18f).apply { setTypeface(null, Typeface.BOLD) })
             if (displayed.isEmpty()) label("No matches found", results)
             else {
-                action("Play all · ${displayed.size} tracks", results) { play(displayed, 0, ordered = true, contextName = "YouTube · $resultQuery") }
+                results.addView(pill("Play all · ${displayed.size} tracks", R.drawable.ic_play) { play(displayed, 0, ordered = true, contextName = "YouTube · $resultQuery") })
                 val list = box(0)
                 viewPicker("youtube", results) { renderTracks(list, displayed, "youtube") }
                 results.addView(list); renderTracks(list, displayed, "youtube")
@@ -594,7 +596,8 @@ class MainActivity : Activity() {
                 }.onFailure { showError(Exception("Playback could not start", it)) }
             }, Executor { tick.post(it) })
         }
-        if (selected.id.startsWith("jf_")) startPlayback(null)
+        // Install a complete context immediately; Media3 buffers its first recording in place.
+        if (!singles || selected.id.startsWith("jf_")) startPlayback(null)
         else {
             playingTitle?.text = "Preparing YouTube audio · ${selected.title}"
             scope.launch { try {
@@ -942,7 +945,9 @@ class MainActivity : Activity() {
     }
     private fun showTracks(title: String, path: String, playlistId: Long? = null) {
         screenJob?.cancel(); backAction = { home() }; content.removeAllViews(); titleView.text = title
-        action("Back") { home() }
+        val toolbar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        toolbar.addView(iconButton("‹", "Back") { home() }, LinearLayout.LayoutParams(dp(48), dp(48)))
+        content.addView(toolbar)
         screenJob = scope.launch { try {
             val playlist = if (playlistId != null) api.obj(path) else null
             if (playlist != null) titleView.text = playlist.optString("name", title)
@@ -958,24 +963,38 @@ class MainActivity : Activity() {
                         canManagePlaylist = playlist.optBoolean("can_manage", playlist.optBoolean("is_owner")),
                         blocked = if (row.isNull("video_id")) "No playable match" else track.blocked)
                 }
+            val playable = tracks.filter { it.blocked.isEmpty() }
+            if (playable.isNotEmpty()) {
+                toolbar.addView(pill("Play all", R.drawable.ic_play) { play(playable, 0, ordered = true, contextName = title) })
+                toolbar.addView(imageButton(R.drawable.ic_shuffle, "Shuffle playlist") {
+                    play(playable.shuffled(), 0, ordered = true, contextName = title)
+                }, LinearLayout.LayoutParams(dp(48), dp(48)))
+            }
             if (playlist != null && playlist.optBoolean("can_manage", playlist.optBoolean("is_owner"))) {
                 val family = playlist.optString("visibility") == "household"
-                action(if (family) "Move to personal playlists" else "Move to family playlists") {
-                    AlertDialog.Builder(this@MainActivity).setTitle("Move playlist?")
-                        .setMessage(if (family) "This will become your personal playlist." else "Everyone in your family will be able to see this playlist.")
-                        .setPositiveButton("Move") { _, _ -> launchWork {
-                            api.call(path, "PATCH", JSONObject().put("visibility", if (family) "private" else "household"))
-                            showTracks(title, path, playlistId)
-                        } }.setNegativeButton("Cancel", null).show()
-                }
-                action("Delete playlist") {
-                    AlertDialog.Builder(this@MainActivity).setTitle("Delete playlist?").setMessage(title)
-                        .setPositiveButton("Delete") { _, _ -> launchWork { api.call(path, "DELETE"); home() } }
-                        .setNegativeButton("Cancel", null).show()
+                toolbar.addView(imageButton(R.drawable.ic_more, "Playlist options") {}, LinearLayout.LayoutParams(dp(48), dp(48)))
+                val more = toolbar.getChildAt(toolbar.childCount - 1)
+                more.setOnClickListener {
+                    PopupMenu(this@MainActivity, more).apply {
+                        menu.add(if (family) "Move to personal playlists" else "Move to family playlists").setOnMenuItemClickListener {
+                            AlertDialog.Builder(this@MainActivity).setTitle("Move playlist?")
+                                .setMessage(if (family) "This will become your personal playlist." else "Everyone in your family will be able to see this playlist.")
+                                .setPositiveButton("Move") { _, _ -> launchWork {
+                                    api.call(path, "PATCH", JSONObject().put("visibility", if (family) "private" else "household"))
+                                    showTracks(title, path, playlistId)
+                                } }.setNegativeButton("Cancel", null).show()
+                            true
+                        }
+                        menu.add("Delete playlist").setOnMenuItemClickListener {
+                            AlertDialog.Builder(this@MainActivity).setTitle("Delete playlist?").setMessage(title)
+                                .setPositiveButton("Delete") { _, _ -> launchWork { api.call(path, "DELETE"); home() } }
+                                .setNegativeButton("Cancel", null).show()
+                            true
+                        }
+                        show()
+                    }
                 }
             }
-            val playable = tracks.filter { it.blocked.isEmpty() }
-            if (playable.isNotEmpty()) action("Play all") { play(playable, 0, ordered = true, contextName = title) }
             val list = box(0)
             viewPicker("songs", content) { renderTracks(list, tracks, "songs") }
             content.addView(list); renderTracks(list, tracks, "songs")
@@ -1108,6 +1127,12 @@ class MainActivity : Activity() {
         }
         content.addView(remember)
         label("Keep your last YouTube results when switching pages. Turn off to clear them when leaving YouTube.")
+        content.addView(Switch(this).apply {
+            text = "Allow seeking in compact player"; setTextColor(Color.WHITE)
+            isChecked = session.compactSeeking
+            setOnCheckedChangeListener { _, checked -> session.compactSeeking = checked; progress?.isEnabled = checked }
+        })
+        label("Open Now Playing to seek by default. Enable this to also seek from the compact player.")
         label("Library")
         val server = input("Jellyfin server URL")
         val username = input("Jellyfin username")
@@ -1138,7 +1163,7 @@ class MainActivity : Activity() {
     }
     private fun permission(name: String) = user.optBoolean("is_root_admin") || user.optJSONArray("permissions")?.let { a -> (0 until a.length()).any { a.optString(it) == name } } == true
     private fun family() {
-        backAction = { home() }; content.removeAllViews(); titleView.text = "Family"; action("Back") { home() }
+        backAction = { home() }; content.removeAllViews(); titleView.text = "Family"; content.addView(iconButton("‹", "Back") { home() }, LinearLayout.LayoutParams(dp(48), dp(48)))
         action("Create member") { memberForm() }
         launchWork {
             for (member in api.array("users").objects()) action("${member.optString("display_name")} · ${member.optString("username")}") {

@@ -38,7 +38,9 @@ class PlaylistUiIntegrationTest {
             error("Could not find $description")
         }
         fun clickText(value: String) {
-            assertTrue(waitNode(value) { it.isVisibleToUser && it.isClickable && it.text?.toString()?.equals(value, ignoreCase = true) == true }.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            var node = waitNode(value) { it.isVisibleToUser && it.text?.toString()?.equals(value, ignoreCase = true) == true }
+            while (!node.isClickable && node.parent != null) node = node.parent
+            assertTrue(node.performAction(AccessibilityNodeInfo.ACTION_CLICK))
             Thread.sleep(150)
         }
         fun library() {
@@ -67,11 +69,14 @@ class PlaylistUiIntegrationTest {
             clickText("Remove from playlist"); clickText("Remove")
             waitNode("empty playlist") { it.text?.toString() == "No songs found" }
             assertEquals(0, api.obj(path).getJSONArray("tracks").length())
-            clickText("Move to personal playlists"); clickText("Move")
-            waitNode("personal playlist") { it.text?.toString() == "Move to family playlists" }
+            fun openOptions() {
+                assertTrue(waitNode("playlist options") { it.contentDescription?.toString() == "Playlist options" }.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            }
+            openOptions(); clickText("Move to personal playlists"); clickText("Move")
+            waitNode("playlist options") { it.contentDescription?.toString() == "Playlist options" }
             assertEquals("private", api.obj(path).getString("visibility"))
-            clickText("Move to family playlists"); clickText("Move")
-            waitNode("family playlist") { it.text?.toString() == "Move to personal playlists" }
+            openOptions(); clickText("Move to family playlists"); clickText("Move")
+            waitNode("playlist options") { it.contentDescription?.toString() == "Playlist options" }
             assertEquals("household", api.obj(path).getString("visibility"))
         } finally { api.call(path, "DELETE") }
     }

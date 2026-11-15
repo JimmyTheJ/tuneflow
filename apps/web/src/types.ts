@@ -218,6 +218,7 @@ export type Playlist = {
   owner_id?: number | null;
   owner_display_name?: string | null;
   is_owner?: boolean;
+  can_manage?: boolean;
   created_at: string;
   updated_at: string;
   track_count: number;

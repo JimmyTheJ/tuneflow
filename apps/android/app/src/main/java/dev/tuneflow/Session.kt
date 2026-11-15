@@ -13,6 +13,9 @@ import java.security.KeyStore
 /** Credentials stay in Android Keystore encrypted storage, outside Android backups. */
 class Session(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences("tuneflow-native", Context.MODE_PRIVATE)
+    var compactSeeking: Boolean
+        get() = prefs.getBoolean("compact_seeking", false)
+        set(value) { prefs.edit().putBoolean("compact_seeking", value).apply() }
     var server: String
         get() = prefs.getString("server", "") ?: ""
         set(value) { prefs.edit().putString("server", value.trim().trimEnd('/')).apply() }
