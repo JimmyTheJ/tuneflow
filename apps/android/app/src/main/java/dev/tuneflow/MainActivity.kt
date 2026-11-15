@@ -945,9 +945,21 @@ class MainActivity : Activity() {
     }
     private fun showTracks(title: String, path: String, playlistId: Long? = null) {
         screenJob?.cancel(); backAction = { home() }; content.removeAllViews(); titleView.text = title
-        val toolbar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        toolbar.addView(iconButton("‹", "Back") { home() }, LinearLayout.LayoutParams(dp(48), dp(48)))
-        content.addView(toolbar)
+        val toolbar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; isBaselineAligned = false
+        }
+        val back = imageButton(R.drawable.ic_back, "Back") { home() }.apply {
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+        }
+        toolbar.addView(back, LinearLayout.LayoutParams(dp(56), dp(56)))
+        val playbackActions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; isBaselineAligned = false
+        }
+        toolbar.addView(playbackActions, LinearLayout.LayoutParams(0, dp(56), 1f))
+        // Equal side slots keep playback centered, including for empty or read-only playlists.
+        val overflowSlot = FrameLayout(this)
+        toolbar.addView(overflowSlot, LinearLayout.LayoutParams(dp(56), dp(56)))
+        content.addView(toolbar, LinearLayout.LayoutParams(-1, dp(56)).apply { bottomMargin = dp(12) })
         screenJob = scope.launch { try {
             val playlist = if (playlistId != null) api.obj(path) else null
             if (playlist != null) titleView.text = playlist.optString("name", title)
@@ -965,15 +977,21 @@ class MainActivity : Activity() {
                 }
             val playable = tracks.filter { it.blocked.isEmpty() }
             if (playable.isNotEmpty()) {
-                toolbar.addView(pill("Play all", R.drawable.ic_play) { play(playable, 0, ordered = true, contextName = title) })
-                toolbar.addView(imageButton(R.drawable.ic_shuffle, "Shuffle playlist") {
+                val playAll = pill("Play all", R.drawable.ic_play) { play(playable, 0, ordered = true, contextName = title) }.apply {
+                    includeFontPadding = false
+                    setPadding(dp(12), 0, dp(12), 0)
+                }
+                playbackActions.addView(playAll, LinearLayout.LayoutParams(-2, dp(48)))
+                playbackActions.addView(imageButton(R.drawable.ic_shuffle, "Shuffle playlist") {
                     play(playable.shuffled(), 0, ordered = true, contextName = title)
-                }, LinearLayout.LayoutParams(dp(48), dp(48)))
+                }, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginStart = dp(8) })
             }
             if (playlist != null && playlist.optBoolean("can_manage", playlist.optBoolean("is_owner"))) {
                 val family = playlist.optString("visibility") == "household"
-                toolbar.addView(imageButton(R.drawable.ic_more, "Playlist options") {}, LinearLayout.LayoutParams(dp(48), dp(48)))
-                val more = toolbar.getChildAt(toolbar.childCount - 1)
+                val more = imageButton(R.drawable.ic_more, "Playlist options") {}.apply {
+                    setPadding(dp(16), dp(16), dp(16), dp(16))
+                }
+                overflowSlot.addView(more, FrameLayout.LayoutParams(dp(56), dp(56), Gravity.END or Gravity.CENTER_VERTICAL))
                 more.setOnClickListener {
                     PopupMenu(this@MainActivity, more).apply {
                         menu.add(if (family) "Move to personal playlists" else "Move to family playlists").setOnMenuItemClickListener {

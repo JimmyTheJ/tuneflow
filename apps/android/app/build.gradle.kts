@@ -16,8 +16,8 @@ android {
         applicationId = "com.tuneflow.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = providers.gradleProperty("buildNumber").getOrElse("408000").toInt()
-        versionName = "0.4.8"
+        versionCode = providers.gradleProperty("buildNumber").getOrElse("409000").toInt()
+        versionName = "0.4.9"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildFeatures { buildConfig = true }
