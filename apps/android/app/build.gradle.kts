@@ -1,4 +1,14 @@
+import java.util.Properties
+
 plugins { id("com.android.application") }
+
+// Keep signing credentials outside the checkout. Override the path for CI or another machine.
+val releaseSigningFile = file(providers.gradleProperty("tuneflowSigningProperties")
+    .getOrElse("${System.getProperty("user.home")}/.android/keystores/tuneflow-release.properties"))
+val releaseSigning = Properties().apply {
+    if (releaseSigningFile.isFile) releaseSigningFile.inputStream().use { load(it) }
+}
+
 android {
     namespace = "dev.tuneflow"
     compileSdk = 37
@@ -15,9 +25,24 @@ android {
         sourceCompatibility = JavaVersion.VERSION_21
         targetCompatibility = JavaVersion.VERSION_21
     }
+    signingConfigs {
+        if (releaseSigningFile.isFile) {
+            create("release") {
+                storeFile = file(requireNotNull(releaseSigning.getProperty("storeFile")))
+                storePassword = requireNotNull(releaseSigning.getProperty("storePassword"))
+                keyAlias = requireNotNull(releaseSigning.getProperty("keyAlias"))
+                keyPassword = requireNotNull(releaseSigning.getProperty("keyPassword"))
+                storeType = "PKCS12"
+            }
+        }
+    }
     buildTypes {
         getByName("debug") { versionNameSuffix = "-native-debug" }
-        getByName("release") { isMinifyEnabled = true; proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro") }
+        getByName("release") {
+            isMinifyEnabled = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            if (releaseSigningFile.isFile) signingConfig = signingConfigs.getByName("release")
+        }
     }
 }
 dependencies {

@@ -249,6 +249,33 @@ do not depend on Metro, Node, or an embedded browser.
 `/mnt/d/Users/jamus/Nextcloud/APKs`, verifying its SHA-256 checksum. The original
 Gradle build output and a descriptive local copy are retained.
 
+For a signed, optimized release, run:
+
+```bash
+cd apps/android
+./gradlew assembleRelease lintRelease
+```
+
+Release signing reads `~/.android/keystores/tuneflow-release.properties` by default.
+Use `-PtuneflowSigningProperties=/absolute/path/to/signing.properties` to override
+it. The properties file contains `storeFile` (an absolute PKCS12 keystore path),
+`storePassword`, `keyAlias`, and `keyPassword`. Keep this file and the keystore
+outside the repository with owner-only access. Without a properties file, Gradle
+produces an unsigned release APK.
+
+This machine's Tuneflow key is `~/.android/keystores/tuneflow-release.p12`, alias
+`tuneflow`; its password is saved in `tuneflow-release.password` in the same folder.
+Back up the keystore and password securely: future direct-distribution releases
+must preserve signing identity to update existing installations. A release signed
+with this key cannot update the debug-signed app directly; uninstalling the debug
+app removes its local app data. Do not uninstall it until you are ready to switch.
+The signed build is `app/build/outputs/apk/release/app-release.apk`; copy only APKs
+to the delivery folder and verify their SHA-256 checksums.
+
+Signing keys also have [encrypted weekly backups to Nextcloud](docs/android-signing-backups.md),
+with 12 archives retained. Save the separate backup recovery password in your
+password manager or an offline copy; it is intentionally excluded from Nextcloud.
+
 The player uses a MediaSessionService, audio focus, headphone-disconnect handling,
 lock-screen/notification controls, a 512 MiB disk cache per Tuneflow account, and
 next-item preloading. Playback begins after buffering instead of downloading a

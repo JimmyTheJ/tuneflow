@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly encrypted Android signing-key backup
+
+[Timer]
+OnCalendar=Sun *-*-* 18:00:00
+Persistent=true
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

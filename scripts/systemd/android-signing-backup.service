@@ -1,0 +1,9 @@
+[Unit]
+Description=Encrypt Android signing keys into Nextcloud
+
+[Service]
+Type=oneshot
+UMask=0077
+NoNewPrivileges=true
+TimeoutStartSec=5min
+ExecStart=%h/.local/bin/signing-key-backup %h/.android/keystores %h/.local/share/android-signing-backup /mnt/d/Users/jamus/Nextcloud/Backups/AndroidSigningKeys 12
