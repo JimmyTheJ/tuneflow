@@ -151,18 +151,40 @@ async fn playlists_roles_and_households_are_isolated() {
     )
     .await;
     assert!(track["id"].is_i64(), "{track}");
+    let (_, duplicate) = request(
+        &app,
+        "POST",
+        &format!("/api/playlists/{pid}/tracks"),
+        &a,
+        json!({"video_id":"abcdefghijk","title":"Second entry"}),
+    )
+    .await;
+    let reorder_path = format!("/api/playlists/{pid}/tracks/reorder");
+    let (status, ordered) = request(
+        &app,
+        "POST",
+        &reorder_path,
+        &a,
+        json!({"track_ids":[duplicate["id"],track["id"]]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{ordered}");
+    assert_eq!(ordered[0]["id"], duplicate["id"]);
+    assert_eq!(ordered[1]["id"], track["id"]);
     assert_eq!(
         request(
             &app,
             "POST",
-            &format!("/api/playlists/{pid}/tracks/reorder"),
+            &reorder_path,
             &a,
-            json!({"track_ids":[]})
+            json!({"track_ids":[track["id"],duplicate["id"],"invalid"]})
         )
         .await
         .0,
         400
     );
+    let (_, saved) = request(&app, "GET", &format!("/api/playlists/{pid}"), &a, json!({})).await;
+    assert_eq!(saved["tracks"][0]["id"], duplicate["id"]);
     let users = db::all(&s.db, "SELECT id FROM users WHERE is_root_admin=0", vec![])
         .await
         .unwrap();

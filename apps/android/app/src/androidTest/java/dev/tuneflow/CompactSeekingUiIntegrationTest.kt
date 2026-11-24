@@ -45,10 +45,14 @@ class CompactSeekingUiIntegrationTest {
             assertTrue(described("Seek in track").isEnabled)
             assertTrue(described("Collapse player").performAction(AccessibilityNodeInfo.ACTION_CLICK))
             assertTrue(described("Settings").performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            val submenu = node("library and playback settings") { it.text?.toString() == "Library & playback" && it.isClickable }
+            assertTrue(submenu.performAction(AccessibilityNodeInfo.ACTION_CLICK))
             val toggle = node("compact seeking preference") { it.text?.toString() == "Allow seeking in compact player" }
             assertTrue(toggle.performAction(AccessibilityNodeInfo.ACTION_CLICK))
             node("enabled compact progress") { it.contentDescription?.toString() == "Compact track progress" && it.isEnabled }
             assertTrue(session.compactSeeking)
+            assertTrue(described("Back").performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            node("settings menu") { it.text?.toString() == "Library & playback" && it.isClickable }
             start()
             node("persisted compact seeking") { it.contentDescription?.toString() == "Compact track progress" && it.isEnabled }
         } finally { session.compactSeeking = false }

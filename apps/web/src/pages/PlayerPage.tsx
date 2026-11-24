@@ -1,6 +1,8 @@
+import { ListPlus } from "lucide-react";
 import { useEffect, useState } from "react";
 import { EqualizerPanel } from "@/components/EqualizerPanel";
 import { LikeButton } from "@/components/LikeButton";
+import { PlaylistPickerModal } from "@/components/PlaylistPickerModal";
 import { PlayerProgress } from "@/components/PlayerProgress";
 import { PlayerQueuePanel } from "@/components/PlayerQueuePanel";
 import { PlayerTransport } from "@/components/PlayerTransport";
@@ -10,13 +12,22 @@ import { StreamModeToggle } from "@/components/StreamModeToggle";
 import { TrackDownloadButton } from "@/components/TrackDownloadButton";
 import { TrackThumb } from "@/components/TrackThumb";
 import { Button } from "@/components/ui/Button";
+import { IconButton } from "@/components/ui/IconButton";
 import { usePlayerPageHotkeys } from "@/hooks/usePlayerPageHotkeys";
 import { trackThumbnailUrl } from "@/lib/thumbnails";
+import { api } from "@/lib/api";
 import {
   hasActivePlayback,
   hasOrphanedPlayback,
   usePlayerStore,
 } from "@/stores/playerStore";
+import type { Playlist, Track } from "@/types";
+
+async function manageablePlaylists() {
+  const [personal, family] = await Promise.all([api.listPlaylists(), api.listPlaylists("household")]);
+  const playlists = new Map([...personal, ...family].map((playlist) => [playlist.id, playlist]));
+  return [...playlists.values()].filter((playlist) => playlist.can_manage ?? playlist.is_owner);
+}
 
 export function PlayerPage() {
   usePlayerPageHotkeys();
@@ -29,6 +40,23 @@ export function PlayerPage() {
   const recoverSession = usePlayerStore((s) => s.recoverSession);
   const stopOrphanedPlayback = usePlayerStore((s) => s.stopOrphanedPlayback);
   const [orphaned, setOrphaned] = useState(false);
+  const [playlistTrack, setPlaylistTrack] = useState<Track | null>(null);
+  const [playlists, setPlaylists] = useState<Playlist[]>([]);
+  const [loadingPlaylists, setLoadingPlaylists] = useState(false);
+  const [playlistStatus, setPlaylistStatus] = useState("");
+
+  const openPlaylistPicker = async (track: Track) => {
+    setLoadingPlaylists(true);
+    setPlaylistStatus("");
+    try {
+      setPlaylists(await manageablePlaylists());
+      setPlaylistTrack(track);
+    } catch (error) {
+      setPlaylistStatus(error instanceof Error ? error.message : "Could not load playlists");
+    } finally {
+      setLoadingPlaylists(false);
+    }
+  };
 
   useEffect(() => {
     const recovered = recoverSession();
@@ -134,8 +162,23 @@ export function PlayerPage() {
         <div className="mt-3 flex items-center justify-center gap-3">
           <p className="m-0 text-lg text-text-secondary">{current.artist ?? "Unknown artist"}</p>
           <LikeButton track={current} size="lg" />
+          <IconButton label="Add to playlist" size="lg" disabled={loadingPlaylists} onClick={() => void openPlaylistPicker(current)}>
+            <ListPlus className="size-5" />
+          </IconButton>
           <TrackDownloadButton track={current} variant="icon" size="lg" />
         </div>
+        {playlistStatus ? <p className="m-0 mt-2 text-sm text-text-secondary" role="status">{playlistStatus}</p> : null}
+        <PlaylistPickerModal
+          visible={playlistTrack !== null}
+          title="Add to playlist"
+          tracks={playlistTrack ? [playlistTrack] : []}
+          playlists={playlists}
+          onClose={() => setPlaylistTrack(null)}
+          onComplete={setPlaylistStatus}
+          onPlaylistsChange={() => {
+            void manageablePlaylists().then(setPlaylists).catch(() => {});
+          }}
+        />
 
         <div className="mt-10 flex w-full max-w-md flex-col items-center gap-5">
           <StreamModeToggle />

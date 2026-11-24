@@ -53,6 +53,7 @@ class MainActivity : Activity() {
     private var sheetProgress: SeekBar? = null
     private var sheetTransport: ImageView? = null
     private var sheetRepeat: TextView? = null
+    private var sheetAddToPlaylist: ImageView? = null
     private var lastRenderedTab = ""
     private fun searchHistory() = SearchHistory(this, "${session.server}|${session.userId}")
     private var sheetTitle: TextView? = null
@@ -66,6 +67,8 @@ class MainActivity : Activity() {
     private var tab = "Home"
     private var pageOffset = 0
     private var backAction: (() -> Unit)? = null
+    private var playlistRefresh: Pair<Long, () -> Unit>? = null
+    private val librarySections = setOf("Artists", "Albums", "Songs", "Playlists")
     private val browseQueries = mutableMapOf<String, String>()
     private val letterLibraryStates = mutableMapOf<String, LetterLibraryState>()
     private val artistAlbumFilters = mutableMapOf<String, String>()
@@ -133,9 +136,10 @@ class MainActivity : Activity() {
         orientation = LinearLayout.VERTICAL; setPadding(dp(padding), dp(padding), dp(padding), dp(padding))
     }
     private fun frame(title: String, detail: Boolean = false) {
+        playlistRefresh = null
         root = box(0); root.setBackgroundColor(background)
         val heading = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(16), dp(8), dp(12), dp(4)) }
-        if (detail) heading.addView(iconButton("‹", "Back") { backAction?.invoke() }, LinearLayout.LayoutParams(dp(42), dp(48)))
+        if (detail) heading.addView(imageButton(R.drawable.ic_back, "Back") { navigateBack() }, LinearLayout.LayoutParams(dp(48), dp(48)))
         titleView = TextView(this).apply { text = title; textSize = 26f; setTextColor(Color.WHITE); setTypeface(null, Typeface.BOLD); maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }
         heading.addView(titleView, LinearLayout.LayoutParams(0, dp(52), 1f))
         if (navigationEnabled && (detail || tab != "Home")) heading.addView(iconButton("⌂", "Go home") { tab = "Home"; home() }, LinearLayout.LayoutParams(dp(48), dp(48)))
@@ -230,7 +234,9 @@ class MainActivity : Activity() {
     private fun home() {
         if (lastRenderedTab == "YouTube" && tab != "YouTube" && !searchHistory().rememberResults) searchHistory().clearResults()
         lastRenderedTab = tab
-        screenJob?.cancel(); pageOffset = 0; backAction = null; navigationEnabled = true; frame(tab)
+        screenJob?.cancel(); pageOffset = 0; navigationEnabled = true
+        backAction = if (tab in librarySections) ({ tab = "Library"; home() }) else null
+        frame(tab, detail = backAction != null)
         when (tab) {
             "Home" -> dashboard()
             "Library" -> libraryHub()
@@ -239,6 +245,7 @@ class MainActivity : Activity() {
             "Playlists" -> playlists()
             "Albums" -> albums()
             "Artists" -> artists()
+            "Songs" -> browseGroups("songs")
             else -> libraryOrDiscovery()
         }
         offerSharedPlaylist()
@@ -246,7 +253,7 @@ class MainActivity : Activity() {
     private fun navigationBar() {
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; setPadding(dp(4), dp(6), dp(4), dp(4)) }
         for ((name, symbol) in listOf("Home" to "⌂", "Search" to "⌕", "Library" to "▥", "YouTube" to "▶", "Settings" to "⚙")) {
-            val selected = tab == name || (name == "Library" && tab in listOf("Artists", "Albums", "Playlists"))
+            val selected = tab == name || (name == "Library" && tab in librarySections)
             val button = box(0).apply { gravity = Gravity.CENTER; background = if (selected) rounded(Color.rgb(31, 50, 39), 12) else null }
             button.addView(text(symbol, 21f, if (selected) mint else secondary).apply { gravity = Gravity.CENTER; setPadding(0, 0, 0, 0) })
             button.addView(text(name, 10f, if (selected) mint else secondary).apply { gravity = Gravity.CENTER; setPadding(0, 0, 0, 0) })
@@ -277,7 +284,7 @@ class MainActivity : Activity() {
         label("Browse your Jellyfin collection")
         action("Artists") { tab = "Artists"; home() }
         action("Albums") { tab = "Albums"; home() }
-        action("Songs") { tab = "Search"; home() }
+        action("Songs") { tab = "Songs"; home() }
         action("Playlists and likes") { tab = "Playlists"; home() }
     }
     // Android 13+ uses the platform gesture callback registered in onCreate.
@@ -355,6 +362,8 @@ class MainActivity : Activity() {
         }
         sheetTitle?.text = item?.mediaMetadata?.title ?: "Nothing playing"
         sheetArtist?.text = item?.mediaMetadata?.artist ?: ""
+        sheetAddToPlaylist?.isEnabled = item != null
+        sheetAddToPlaylist?.alpha = if (item == null) 0.4f else 1f
         sheetElapsed?.text = formatTime(p.currentPosition)
         sheetDuration?.text = formatTime(p.duration)
         val artwork = item?.mediaMetadata?.artworkUri?.toString().orEmpty()
@@ -385,6 +394,10 @@ class MainActivity : Activity() {
         panel.addView(handle)
         val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(20), 0, dp(8), 0) }
         top.addView(text("NOW PLAYING", 12f, secondary).apply { letterSpacing = 0.12f }, LinearLayout.LayoutParams(0, -2, 1f))
+        sheetAddToPlaylist = imageButton(R.drawable.ic_playlist_add, "Add to playlist") {
+            p.currentMediaItem?.let { choosePlaylist(trackFromItem(it)) }
+        }
+        top.addView(sheetAddToPlaylist, LinearLayout.LayoutParams(dp(48), dp(48)))
         top.addView(imageButton(R.drawable.ic_more, "Track information") { p.currentMediaItem?.let { trackInfo(trackFromItem(it)) } }, LinearLayout.LayoutParams(dp(48), dp(48)))
         top.addView(imageButton(R.drawable.ic_collapse, "Collapse player") { dialog.dismiss() }, LinearLayout.LayoutParams(dp(48), dp(48)))
         panel.addView(top)
@@ -441,7 +454,7 @@ class MainActivity : Activity() {
         dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
         dialog.window?.setGravity(Gravity.BOTTOM)
         dialog.window?.attributes?.windowAnimations = R.style.PlayerSheetAnimation
-        dialog.setOnDismissListener { playerSheet = null; sheetProgress = null; sheetTransport = null; sheetRepeat = null; sheetTitle = null; sheetArtist = null; sheetArtwork = null; sheetElapsed = null; sheetDuration = null }
+        dialog.setOnDismissListener { playerSheet = null; sheetProgress = null; sheetTransport = null; sheetRepeat = null; sheetAddToPlaylist = null; sheetTitle = null; sheetArtist = null; sheetArtwork = null; sheetElapsed = null; sheetDuration = null }
         playerSheet = dialog; dialog.show()
         dialog.window?.setLayout(-1, (resources.displayMetrics.heightPixels * 0.94f).toInt())
         loadArtwork(sheetArtwork, p.currentMediaItem?.mediaMetadata?.artworkUri?.toString())
@@ -672,21 +685,42 @@ class MainActivity : Activity() {
             AlertDialog.Builder(this).setTitle("Remove track?").setMessage(track.title)
                 .setPositiveButton("Remove") { _, _ -> launchWork {
                     api.call("playlists/${track.playlistId}/tracks/${track.playlistTrackId}", "DELETE")
-                    showTracks(titleView.text.toString(), "playlists/${track.playlistId}", track.playlistId)
+                    refreshPlaylist(track.playlistId)
                 } }.setNegativeButton("Cancel", null).show()
         }
         if (track.id.isNotBlank() && track.id != "null") option("Like") { launchWork { api.call("likes", "POST", track.json()); Toast.makeText(this@MainActivity, "Liked", Toast.LENGTH_SHORT).show() } }
-        option("Add to playlist") { launchWork {
-            val playlists = (api.array("playlists").objects() + api.array("playlists?scope=household").objects())
-                .distinctBy { it.getLong("id") }.filter { it.optBoolean("can_manage", it.optBoolean("is_owner")) }
-            AlertDialog.Builder(this@MainActivity).setTitle("Add to playlist").setItems(playlists.map { it.optString("name") }.toTypedArray()) { _, index ->
-                launchWork { api.call("playlists/${playlists[index].getLong("id")}/tracks", "POST", track.json()); Toast.makeText(this@MainActivity, "Added", Toast.LENGTH_SHORT).show() }
-            }.show()
-        } }
+        if (track.id.isNotBlank() && track.id != "null") option("Add to playlist") { choosePlaylist(track) }
         option("Cancel") { }
         dialog.setContentView(panel); dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
         dialog.window?.setGravity(Gravity.BOTTOM); dialog.window?.attributes?.windowAnimations = R.style.PlayerSheetAnimation
         dialog.show(); dialog.window?.setLayout(-1, -2)
+    }
+    private fun choosePlaylist(track: Track) = launchWork {
+        val playlists = (api.array("playlists").objects() + api.array("playlists?scope=household").objects())
+            .distinctBy { it.getLong("id") }
+            .filter { it.optBoolean("can_manage", it.optBoolean("is_owner")) }
+        val picker = AlertDialog.Builder(this).setTitle("Add to playlist")
+        if (playlists.isEmpty()) {
+            picker.setMessage("Create a playlist in Library to add this track.").setPositiveButton("OK", null)
+        } else {
+            val choices = playlists.map {
+                val scope = if (it.optString("visibility") == "household") "Family" else "Personal"
+                "${it.getString("name")} · $scope"
+            }
+            picker.setItems(choices.toTypedArray()) { _, index ->
+                val playlist = playlists[index]
+                val id = playlist.getLong("id")
+                launchWork {
+                    api.call("playlists/$id/tracks", "POST", track.json())
+                    refreshPlaylist(id)
+                    Toast.makeText(this, "Added to ${playlist.getString("name")}", Toast.LENGTH_SHORT).show()
+                }
+            }.setNegativeButton("Cancel", null)
+        }
+        picker.show()
+    }
+    private fun refreshPlaylist(id: Long) {
+        playlistRefresh?.takeIf { it.first == id }?.second?.invoke()
     }
     private fun viewMode(section: String) = getSharedPreferences("library_views", MODE_PRIVATE).getString(section, "List") ?: "List"
     private fun viewPicker(section: String, target: LinearLayout, onChange: () -> Unit) {
@@ -943,12 +977,13 @@ class MainActivity : Activity() {
         content.addView(list); content.addView(paging)
         load()
     }
-    private fun showTracks(title: String, path: String, playlistId: Long? = null) {
-        screenJob?.cancel(); backAction = { home() }; content.removeAllViews(); titleView.text = title
+    private fun showTracks(title: String, path: String, playlistId: Long? = null, onBack: () -> Unit = { home() }) {
+        screenJob?.cancel(); backAction = onBack; frame(title)
+        if (playlistId != null) playlistRefresh = playlistId to { showTracks(title, path, playlistId, onBack) }
         val toolbar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; isBaselineAligned = false
         }
-        val back = imageButton(R.drawable.ic_back, "Back") { home() }.apply {
+        val back = imageButton(R.drawable.ic_back, "Back") { navigateBack() }.apply {
             setPadding(dp(16), dp(16), dp(16), dp(16))
         }
         toolbar.addView(back, LinearLayout.LayoutParams(dp(56), dp(56)))
@@ -994,18 +1029,25 @@ class MainActivity : Activity() {
                 overflowSlot.addView(more, FrameLayout.LayoutParams(dp(56), dp(56), Gravity.END or Gravity.CENTER_VERTICAL))
                 more.setOnClickListener {
                     PopupMenu(this@MainActivity, more).apply {
+                        if (tracks.size > 1) menu.add("Reorder tracks").setOnMenuItemClickListener {
+                            showPlaylistOrder(this@MainActivity, scope, tracks) { order ->
+                                api.call("$path/tracks/reorder", "POST", JSONObject().put("track_ids", JSONArray(order)))
+                                refreshPlaylist(playlist.getLong("id"))
+                            }
+                            true
+                        }
                         menu.add(if (family) "Move to personal playlists" else "Move to family playlists").setOnMenuItemClickListener {
                             AlertDialog.Builder(this@MainActivity).setTitle("Move playlist?")
                                 .setMessage(if (family) "This will become your personal playlist." else "Everyone in your family will be able to see this playlist.")
                                 .setPositiveButton("Move") { _, _ -> launchWork {
                                     api.call(path, "PATCH", JSONObject().put("visibility", if (family) "private" else "household"))
-                                    showTracks(title, path, playlistId)
+                                    refreshPlaylist(playlist.getLong("id"))
                                 } }.setNegativeButton("Cancel", null).show()
                             true
                         }
                         menu.add("Delete playlist").setOnMenuItemClickListener {
                             AlertDialog.Builder(this@MainActivity).setTitle("Delete playlist?").setMessage(title)
-                                .setPositiveButton("Delete") { _, _ -> launchWork { api.call(path, "DELETE"); home() } }
+                                .setPositiveButton("Delete") { _, _ -> launchWork { api.call(path, "DELETE"); if (playlistRefresh?.first == playlistId) onBack() } }
                                 .setNegativeButton("Cancel", null).show()
                             true
                         }
@@ -1016,7 +1058,7 @@ class MainActivity : Activity() {
             val list = box(0)
             viewPicker("songs", content) { renderTracks(list, tracks, "songs") }
             content.addView(list); renderTracks(list, tracks, "songs")
-        } catch (e: Exception) { showError(e) } }
+        } catch (e: CancellationException) { throw e } catch (e: Exception) { showError(e) } }
     }
     private fun importSpotify(initialLink: String = "") {
         val form = box()
@@ -1046,8 +1088,8 @@ class MainActivity : Activity() {
         }
         dialog.show()
     }
-    private fun showImport(jobId: Long) {
-        screenJob?.cancel(); backAction = { tab = "Playlists"; home() }; frame("Playlist import", detail = true)
+    private fun showImport(jobId: Long, onBack: () -> Unit = { tab = "Playlists"; home() }) {
+        screenJob?.cancel(); backAction = onBack; frame("Playlist import", detail = true)
         val status = text("Checking import…"); content.addView(status)
         val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { isIndeterminate = true }
         content.addView(bar)
@@ -1064,7 +1106,7 @@ class MainActivity : Activity() {
                         bar.visibility = View.GONE
                         action("Open imported playlist", result) {
                             val pid = job.getLong("result_playlist_id")
-                            showTracks(job.optString("requested_name").ifBlank { "Imported playlist" }, "playlists/$pid", pid)
+                            showTracks(job.optString("requested_name").ifBlank { "Imported playlist" }, "playlists/$pid", pid) { showImport(jobId, onBack) }
                         }
                         return@launch
                     }
@@ -1078,7 +1120,7 @@ class MainActivity : Activity() {
             }
         } catch (e: CancellationException) { throw e } catch (e: Exception) {
             bar.visibility = View.GONE; status.text = e.message ?: "Could not check import"
-            action("Retry", result) { showImport(jobId) }
+            action("Retry", result) { showImport(jobId, onBack) }
         } }
     }
     private fun importHistory() {
@@ -1086,7 +1128,9 @@ class MainActivity : Activity() {
         screenJob = scope.launch { try {
             val jobs = api.array("imports").objects()
             if (jobs.isEmpty()) label("No playlist imports yet")
-            for (job in jobs) action("${job.optString("requested_name").takeUnless { it == "null" || it.isBlank() } ?: "Spotify playlist"} · ${job.optString("status")}") { showImport(job.getLong("id")) }
+            for (job in jobs) action("${job.optString("requested_name").takeUnless { it == "null" || it.isBlank() } ?: "Spotify playlist"} · ${job.optString("status")}") {
+                showImport(job.getLong("id")) { importHistory() }
+            }
         } catch (e: CancellationException) { throw e } catch (e: Exception) { showError(e) } }
     }
     private fun findPlaylistMatch(track: Track) {
@@ -1108,7 +1152,7 @@ class MainActivity : Activity() {
                     AlertDialog.Builder(this@MainActivity).setTitle("Use this recording?").setMessage("${candidate.title}\n${candidate.artist}")
                         .setPositiveButton("Use recording") { _, _ -> launchWork {
                             api.call("playlists/${track.playlistId}/tracks/${track.playlistTrackId}", "PATCH", candidate.json())
-                            dialog.dismiss(); showTracks(titleView.text.toString(), "playlists/${track.playlistId}", track.playlistId)
+                            dialog.dismiss(); refreshPlaylist(track.playlistId)
                         } }.setNegativeButton("Cancel", null).show()
                 }
             } catch (e: CancellationException) { throw e } catch (e: Exception) { results.removeAllViews(); label(e.message ?: "Search failed", results) } }
@@ -1133,7 +1177,7 @@ class MainActivity : Activity() {
             for (p in api.array("playlists").objects()) action("${p.optString("name")} · ${p.optInt("track_count")} tracks") { showTracks(p.getString("name"), "playlists/${p.getLong("id")}", p.getLong("id")) }
             label("Household playlists")
             for (p in api.array("playlists?scope=household").objects()) action(p.optString("name")) { showTracks(p.getString("name"), "playlists/${p.getLong("id")}", p.getLong("id")) }
-        } catch (e: Exception) { showError(e) } }
+        } catch (e: CancellationException) { throw e } catch (e: Exception) { showError(e) } }
     }
     private fun settings() {
         label("Signed in as ${user.optString("display_name")} · ${session.household}")
@@ -1145,28 +1189,7 @@ class MainActivity : Activity() {
         }
         content.addView(remember)
         label("Keep your last YouTube results when switching pages. Turn off to clear them when leaving YouTube.")
-        content.addView(Switch(this).apply {
-            text = "Allow seeking in compact player"; setTextColor(Color.WHITE)
-            isChecked = session.compactSeeking
-            setOnCheckedChangeListener { _, checked -> session.compactSeeking = checked; progress?.isEnabled = checked }
-        })
-        label("Open Now Playing to seek by default. Enable this to also seek from the compact player.")
-        label("Library")
-        val server = input("Jellyfin server URL")
-        val username = input("Jellyfin username")
-        val password = input("Jellyfin password", secret = true)
-        val status = text("Checking connection…", color = secondary); content.addView(status)
-        launchWork {
-            val r = api.obj("jellyfin/status")
-            status.text = if (r.optBoolean("linked")) "${r.getJSONObject("connection").optString("display_name")} · ${r.optInt("track_count")} tracks\nLast sync: ${r.getJSONObject("connection").optString("synced_at", "Never")}" else "No Jellyfin account linked"
-            if (r.optBoolean("linked")) server.setText(r.getJSONObject("connection").optString("server_url")) else server.setText(r.optString("default_server_url", "").takeUnless { it == "null" } ?: "")
-        }
-        action("Link Jellyfin and sync") { launchWork {
-            api.call("jellyfin/link", "POST", JSONObject().put("server_url", server.text.toString()).put("username", username.text.toString()).put("password", password.text.toString()))
-            password.setText(""); api.call("jellyfin/sync", "POST"); status.text = "Library sync queued. You can browse while it runs."
-        } }
-        action("Sync library") { launchWork { api.call("jellyfin/sync", "POST"); status.text = "Library sync queued" } }
-        action("Unlink Jellyfin") { AlertDialog.Builder(this).setMessage("Unlink your Jellyfin account and remove its Tuneflow index?").setPositiveButton("Unlink") { _, _ -> launchWork { controller?.stop(); controller?.clearMediaItems(); api.call("jellyfin", "DELETE"); home() } }.setNegativeButton("Cancel", null).show() }
+        action("Library & playback") { libraryPlaybackSettings() }
         if (permission("manage_household_members")) action("Family members") { family() }
         if (user.optBoolean("is_root_admin")) action("Create household") { createHousehold() }
         action("Sign out") { launchWork {
@@ -1178,6 +1201,37 @@ class MainActivity : Activity() {
                 } }.setNegativeButton("Cancel", null).show()
             } else logout()
         } }
+    }
+    private fun libraryPlaybackSettings() {
+        screenJob?.cancel(); backAction = { home() }; frame("Library & playback", detail = true)
+        label("Playback")
+        content.addView(Switch(this).apply {
+            text = "Allow seeking in compact player"; setTextColor(Color.WHITE)
+            isChecked = session.compactSeeking
+            setOnCheckedChangeListener { _, checked -> session.compactSeeking = checked; progress?.isEnabled = checked }
+        })
+        label("Open Now Playing to seek by default. Enable this to also seek from the compact player.")
+        label("Library")
+        val server = input("Jellyfin server URL")
+        val username = input("Jellyfin username")
+        val password = input("Jellyfin password", secret = true)
+        val status = text("Checking connection…", color = secondary); content.addView(status)
+        screenJob = scope.launch { try {
+            val r = api.obj("jellyfin/status")
+            status.text = if (r.optBoolean("linked")) "${r.getJSONObject("connection").optString("display_name")} · ${r.optInt("track_count")} tracks\nLast sync: ${r.getJSONObject("connection").optString("synced_at", "Never")}" else "No Jellyfin account linked"
+            if (r.optBoolean("linked")) server.setText(r.getJSONObject("connection").optString("server_url")) else server.setText(r.optString("default_server_url", "").takeUnless { it == "null" } ?: "")
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
+            status.text = e.message ?: "Could not check Jellyfin connection"
+        } }
+        action("Link Jellyfin and sync") { launchWork {
+            api.call("jellyfin/link", "POST", JSONObject().put("server_url", server.text.toString()).put("username", username.text.toString()).put("password", password.text.toString()))
+            password.setText(""); api.call("jellyfin/sync", "POST"); status.text = "Library sync queued. You can browse while it runs."
+        } }
+        action("Sync library") { launchWork { api.call("jellyfin/sync", "POST"); status.text = "Library sync queued" } }
+        action("Unlink Jellyfin") { AlertDialog.Builder(this).setMessage("Unlink your Jellyfin account and remove its Tuneflow index?").setPositiveButton("Unlink") { _, _ -> launchWork {
+            controller?.stop(); controller?.clearMediaItems(); api.call("jellyfin", "DELETE")
+            if (status.isAttachedToWindow) libraryPlaybackSettings()
+        } }.setNegativeButton("Cancel", null).show() }
     }
     private fun permission(name: String) = user.optBoolean("is_root_admin") || user.optJSONArray("permissions")?.let { a -> (0 until a.length()).any { a.optString(it) == name } } == true
     private fun family() {

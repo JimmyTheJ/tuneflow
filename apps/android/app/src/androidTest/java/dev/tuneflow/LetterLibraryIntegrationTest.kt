@@ -76,13 +76,14 @@ class LetterLibraryIntegrationTest {
         waitNode("last artist after lazy paging") { it.text?.toString() == "Alpha 084" }
         pages = requests().drop(baseline).filter { "/artists?initial=A" in it }
         assertTrue(pages.any { "offset=40" in it }); assertTrue(pages.any { "offset=80" in it })
-        clickDescription("Library"); clickText("Albums")
+        clickDescription("Back"); clickText("Albums")
         waitNode("album letters") { it.isClickable && it.contentDescription?.toString() == "Expand albums A" }
         val albumRequests = requests().drop(baseline).filter { "/albums?initial=" in it }
         assertTrue("Albums start collapsed too", albumRequests.isEmpty())
         clickText("A–Z · Jump to letter"); clickDescription("Jump to albums A")
         waitNode("first album") { it.text?.toString() == "A record 000" }
-        clickDescription("Library"); clickText("Artists")
+        assertTrue(ui.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK))
+        clickText("Artists")
         // Search narrows the index without eagerly fetching the matching entries.
         browser().performAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)
         repeat(18) {
@@ -109,7 +110,7 @@ class LetterLibraryIntegrationTest {
         // Picking immediately must apply the draft, even before the 300 ms debounce.
         clickText("A–Z · Jump to letter"); clickDescription("Jump to artists A")
         waitNode("immediate filtered jump") { it.text?.toString() == "Alpha 083" && it.className?.toString() == "android.widget.TextView" }
-        clickDescription("Library"); clickText("Songs")
+        clickDescription("Back"); clickText("Songs")
         waitNode("song letters") { it.isClickable && it.contentDescription?.toString() == "Expand songs A" }
         val songBaseline = requests().size
         assertNull(find { it.text?.toString() == "Letter fixture song" })
@@ -121,6 +122,9 @@ class LetterLibraryIntegrationTest {
         clickDescription("Expand songs L")
         waitNode("cached song page") { it.text?.toString() == "Letter fixture song" }
         assertEquals(1, requests().drop(songBaseline).count { "/tracks?initial=L" in it })
-
+        clickDescription("Back")
+        clickText("Playlists and likes")
+        clickDescription("Back")
+        waitNode("library hub") { it.isClickable && it.text?.toString() == "Playlists and likes" }
     }
 }

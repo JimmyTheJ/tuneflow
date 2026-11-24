@@ -62,8 +62,8 @@ tiles, List, and Details views; the choice is saved separately for each tab.
 Open an artist to browse their albums and songs, or open an album for its tracklist.
 Play all on an artist or album replaces the queue with that selection; selecting
 a song plays only that song. Album playback uses disc and track order. If you
-synced before this browsing update, run **Sync library** again in Settings to
-fill in album artist and track numbers from Jellyfin.
+synced before this browsing update, run **Sync library** again to fill in album
+artist and track numbers from Jellyfin.
 The web and Android Artists, Albums and Songs browsers start with collapsed
 initial groups, ordered **A–Z, then 0–9, then #** for other starting characters.
 Artists group by name; albums and songs group by title. The web letter bar and
@@ -86,7 +86,10 @@ Shuffle plays every available recording once in a random order without changing
 saved playlist order. Move between personal and family playlists, delete, and
 other secondary actions are in **Playlist options** (⋯). The web library supports
 Spotify import and family playlists; owners and family administrators can manage
-shared playlists. Other family members can save a personal copy.
+shared playlists. Other family members can save a personal copy. On Android,
+choose **Reorder tracks** from Playlist options, hold and drag a track's handle,
+then tap **Save**. In Now Playing on Android and web, use **Add to playlist** to
+save the current track to a playlist you manage.
 
 Partially matched Spotify imports keep their unmatched songs in the track list.
 On Android, open a song's options and choose **Choose playable match**; on web,
@@ -95,8 +98,9 @@ The imported song name, position, and Spotify identity are preserved. You can al
 correct an existing match the same way.
 
 Android's compact progress bar is read-only by default. Open Now Playing to seek,
-or enable **Allow seeking in compact player** in Settings. This preference is
-saved on the device.
+or enable **Allow seeking in compact player** under **Settings → Library & playback**.
+Jellyfin linking and sync controls are in the same submenu. The seeking preference
+is saved on the device.
 
 Android's expanded Now Playing panel scrolls into two upcoming queues. Explicit
 requests (**Play next** or **Add to your queue**) play before the remaining

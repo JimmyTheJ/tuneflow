@@ -99,14 +99,7 @@ fn track_body(b: &Value) -> Result<()> {
 }
 async fn add_track(s: &Shared, u: &Value, pid: i64, b: &Value) -> Result<Value> {
     track_body(b)?;
-    let pos = db::one(
-        &s.db,
-        "SELECT coalesce(max(position),-1)+1 n FROM playlist_tracks WHERE playlist_id=?",
-        vec![json!(pid)],
-    )
-    .await?["n"]
-        .clone();
-    let tid=db::exec(&s.db,"INSERT INTO playlist_tracks(playlist_id,video_id,title,artist,thumbnail_url,duration_sec,position,match_status,added_by_user_id) VALUES(?,?,?,?,?,?,?,'matched',?)",vec![json!(pid),b["video_id"].clone(),b["title"].clone(),b["artist"].clone(),b["thumbnail_url"].clone(),b["duration_sec"].clone(),pos,json!(id(u))]).await?;
+    let tid=db::exec(&s.db,"INSERT INTO playlist_tracks(playlist_id,video_id,title,artist,thumbnail_url,duration_sec,position,match_status,added_by_user_id) VALUES(?,?,?,?,?,?,(SELECT coalesce(max(position),-1)+1 FROM playlist_tracks WHERE playlist_id=?),'matched',?)",vec![json!(pid),b["video_id"].clone(),b["title"].clone(),b["artist"].clone(),b["thumbnail_url"].clone(),b["duration_sec"].clone(),json!(pid),json!(id(u))]).await?;
     db::exec(
         &s.db,
         "UPDATE playlists SET updated_at=CURRENT_TIMESTAMP WHERE id=?",
@@ -119,6 +112,39 @@ async fn add_track(s: &Shared, u: &Value, pid: i64, b: &Value) -> Result<Value> 
         vec![json!(tid)],
     )
     .await
+}
+async fn reorder_tracks(s: &Shared, pid: i64, body: Value) -> Result<Value> {
+    let ids = serde_json::from_value::<Vec<i64>>(body["track_ids"].clone())
+        .map_err(|_| ApiError::bad("track_ids must be an array of playlist track IDs"))?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    let existing = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM playlist_tracks WHERE playlist_id=? ORDER BY id",
+    )
+    .bind(pid)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut sorted = ids.clone();
+    sorted.sort_unstable();
+    if sorted != existing {
+        return Err(ApiError::bad(
+            "Track order must contain every playlist track exactly once",
+        ));
+    }
+    for (position, track_id) in ids.into_iter().enumerate() {
+        sqlx::query("UPDATE playlist_tracks SET position=? WHERE id=? AND playlist_id=?")
+            .bind(position as i64)
+            .bind(track_id)
+            .bind(pid)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let rows =
+        sqlx::query("SELECT * FROM playlist_tracks WHERE playlist_id=? ORDER BY position,id")
+            .bind(pid)
+            .fetch_all(&mut *tx)
+            .await?;
+    tx.commit().await?;
+    Ok(json!(rows.iter().map(db::value).collect::<Vec<_>>()))
 }
 pub async fn personal(
     s: &Shared,
@@ -165,11 +191,7 @@ pub async fn personal(
  db::exec(&s.db,"UPDATE playlist_tracks SET video_id=?,thumbnail_url=?,duration_sec=?,match_status='matched',match_score=100 WHERE playlist_id=? AND id=?",vec![b["video_id"].clone(),b["thumbnail_url"].clone(),b["duration_sec"].clone(),json!(pid),json!(tid)]).await?;
  db::one(&s.db,"SELECT * FROM playlist_tracks WHERE playlist_id=? AND id=?",vec![json!(pid),json!(tid)]).await},
  ("DELETE",["tracks",tid])=>{db::exec(&s.db,"DELETE FROM playlist_tracks WHERE playlist_id=? AND id=?",vec![json!(pid),json!(tid.parse::<i64>().map_err(|_|ApiError::missing())?)]).await?;Ok(Value::Null)},
- ("POST",["tracks","reorder"])=>{
- let ids=b["track_ids"].as_array().ok_or_else(||ApiError::bad("track_ids required"))?;let existing=db::all(&s.db,"SELECT id FROM playlist_tracks WHERE playlist_id=?",vec![json!(pid)]).await?;
- let mut sorted=ids.iter().filter_map(Value::as_i64).collect::<Vec<_>>();sorted.sort();let mut want=existing.iter().map(id).collect::<Vec<_>>();want.sort();if sorted!=want{return Err(ApiError::bad("Track order must contain every playlist track exactly once"));}
- let mut tx=s.db.begin().await?;for(pos,tid)in ids.iter().enumerate(){sqlx::query("UPDATE playlist_tracks SET position=? WHERE id=? AND playlist_id=?").bind(pos as i64).bind(tid.as_i64()).bind(pid).execute(&mut *tx).await?;}tx.commit().await?;
- Ok(json!(db::all(&s.db,"SELECT * FROM playlist_tracks WHERE playlist_id=? ORDER BY position",vec![json!(pid)]).await?))},
+ ("POST",["tracks","reorder"])=>reorder_tracks(s,pid,b).await,
  _=>Err(ApiError::missing())}
  },_=>Err(ApiError::missing())
  }
