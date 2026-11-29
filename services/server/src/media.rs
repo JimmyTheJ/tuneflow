@@ -2,7 +2,7 @@ use crate::{
     Params, Shared, auth,
     db::{self, id, text},
     error::{ApiError, Result},
-    jellyfin,
+    jellyfin, normalization,
 };
 use axum::{
     body::Body,
@@ -178,14 +178,14 @@ pub async fn resolve(s: &Shared, vid: &str, video: bool) -> Result<Value> {
     result
 }
 pub async fn stream_info(s: &Shared, u: &Value, vid: &str) -> Result<Value> {
-    let mut t = if let Some(item) = vid.strip_prefix("jf_") {
+    let (mut t, normalization_source) = if let Some(item) = vid.strip_prefix("jf_") {
         let row = db::one(
             &s.db,
             "SELECT * FROM library_tracks WHERE user_id=? AND item_id=?",
             vec![json!(id(u)), json!(item)],
         )
         .await?;
-        crate::library::track_from_row(s, u, &row)?
+        (crate::library::track_from_row(s, u, &row)?, Some(row))
     } else if let Some(entry) = db::optional(
         &s.db,
         "SELECT * FROM audio_cache_entries WHERE video_id=?",
@@ -197,14 +197,22 @@ pub async fn stream_info(s: &Shared, u: &Value, vid: &str) -> Result<Value> {
             .await
             .unwrap_or(false)
         {
-            json!({"video_id":vid,"title":entry["title"],"artist":entry["artist"],"duration_sec":entry["duration_sec"],"thumbnail_url":entry["thumbnail_url"],"mime_type":entry["mime_type"],"source":"youtube"})
+            (
+                json!({"video_id":vid,"title":entry["title"],"artist":entry["artist"],"duration_sec":entry["duration_sec"],"thumbnail_url":entry["thumbnail_url"],"mime_type":entry["mime_type"],"source":"youtube"}),
+                Some(entry),
+            )
         } else {
-            resolve(s, vid, false).await?
+            (resolve(s, vid, false).await?, None)
         }
     } else {
-        resolve(s, vid, false).await?
+        (resolve(s, vid, false).await?, None)
     };
     auth::enforce(s, u, Some(&t), false).await?;
+    if let Some(source) = normalization_source
+        && let Some(gain) = normalization::gain_for_stream(s, vid, &source).await
+    {
+        t["normalization_gain_db"] = json!(gain);
+    }
     let ticket = auth::token(s, id(u), Some(vid.into()))?;
     t["audio_url"] = json!(format!("/api/music/audio/{vid}?token={ticket}"));
     t["playable_video_id"] = json!(vid);
@@ -456,8 +464,12 @@ async fn proxy(
             && bytes > 0
         {
             drop(f);
-            if tokio::fs::rename(&tmp, &final_path).await.is_ok() {
-                let _=db::exec(&s.db,"INSERT INTO audio_cache_entries(video_id,file_path,file_size_bytes,mime_type,title,artist,thumbnail_url,duration_sec,has_video) VALUES(?,?,?,?,?,?,?,?,0) ON CONFLICT(video_id) DO UPDATE SET file_path=excluded.file_path,file_size_bytes=excluded.file_size_bytes,mime_type=excluded.mime_type",vec![t["video_id"].clone(),json!(final_path.to_string_lossy()),json!(bytes),t["mime_type"].clone(),t["title"].clone(),t["artist"].clone(),t["thumbnail_url"].clone(),t["duration_sec"].clone()]).await;
+            if tokio::fs::rename(&tmp, &final_path).await.is_ok()
+                && db::exec(&s.db,"INSERT INTO audio_cache_entries(video_id,file_path,file_size_bytes,mime_type,title,artist,thumbnail_url,duration_sec,has_video) VALUES(?,?,?,?,?,?,?,?,0) ON CONFLICT(video_id) DO UPDATE SET file_path=excluded.file_path,file_size_bytes=excluded.file_size_bytes,mime_type=excluded.mime_type",vec![t["video_id"].clone(),json!(final_path.to_string_lossy()),json!(bytes),t["mime_type"].clone(),t["title"].clone(),t["artist"].clone(),t["thumbnail_url"].clone(),t["duration_sec"].clone()]).await.is_ok()
+            {
+                // Close the playback body before looking for work for the analyzer.
+                drop(send);
+                normalization::cache_completed(&s, text(&t, "video_id")).await;
             }
         }
         let _ = tokio::fs::remove_file(tmp).await;

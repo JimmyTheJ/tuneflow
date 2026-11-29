@@ -7,6 +7,7 @@ pub mod jellyfin;
 pub mod library;
 pub mod management;
 pub mod media;
+mod normalization;
 mod playlist_matches;
 pub mod search;
 pub mod spotify;
@@ -68,6 +69,7 @@ pub struct App {
     pub catalog_gate: Mutex<Instant>,
     pub limits: Mutex<HashMap<String, (Instant, u32)>>,
     pub metrics: Metrics,
+    normalization: normalization::Analyzer,
 }
 pub type Shared = Arc<App>;
 pub type Params = HashMap<String, String>;
@@ -140,6 +142,7 @@ impl App {
             catalog_gate: Mutex::new(Instant::now() - Duration::from_secs(1)),
             limits: Mutex::new(HashMap::new()),
             metrics: Metrics::default(),
+            normalization: normalization::Analyzer::new(),
         }))
     }
 }

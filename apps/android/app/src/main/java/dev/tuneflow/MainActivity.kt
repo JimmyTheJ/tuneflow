@@ -1290,7 +1290,10 @@ class MainActivity : Activity() {
         label("Keep your last YouTube results when switching pages. Turn off to clear them when leaving YouTube.")
         action("Library & playback") { libraryPlaybackSettings() }
         if (permission("manage_household_members")) action("Family members") { family() }
-        if (user.optBoolean("is_root_admin")) action("Create household") { createHousehold() }
+        if (user.optBoolean("is_root_admin")) {
+            action("Volume normalization") { normalizationSettings() }
+            action("Create household") { createHousehold() }
+        }
         action("Sign out") { launchWork {
             val enforced = api.obj("auth/parent-pin/enforced").optBoolean("enforced")
             if (enforced) {
@@ -1300,6 +1303,41 @@ class MainActivity : Activity() {
                 } }.setNegativeButton("Cancel", null).show()
             } else logout()
         } }
+    }
+    private fun normalizationSettings() = launchWork {
+        val settings = api.obj("admin/normalization")
+        val form = box()
+        val enabled = Switch(this).apply {
+            text = "Normalize playback volume"; setTextColor(Color.WHITE)
+            isChecked = settings.getBoolean("enabled")
+        }
+        form.addView(enabled)
+        val target = input("Target loudness (LUFS)", target = form).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_SIGNED or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            setText(settings.getDouble("target_lufs").toString())
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Volume normalization")
+            .setMessage("Sets a shared loudness target on this server. Loud tracks are turned down during playback.")
+            .setView(form).setPositiveButton("Save", null).setNegativeButton("Cancel", null).show()
+        val save = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+        save.setOnClickListener {
+            val value = target.text.toString().toDoubleOrNull()
+            if (value == null || value !in -30.0..-10.0) {
+                target.error = "Enter a target from −30 to −10 LUFS"
+                return@setOnClickListener
+            }
+            save.isEnabled = false
+            launchWork {
+                try {
+                    api.obj("admin/normalization", "PUT", JSONObject().put("enabled", enabled.isChecked).put("target_lufs", value))
+                    dialog.dismiss()
+                    Toast.makeText(this@MainActivity, "Volume normalization saved", Toast.LENGTH_SHORT).show()
+                } finally {
+                    save.isEnabled = true
+                }
+            }
+        }
     }
     private fun libraryPlaybackSettings() {
         screenJob?.cancel(); backAction = { home() }; frame("Library & playback", detail = true)

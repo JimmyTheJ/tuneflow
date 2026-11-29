@@ -28,6 +28,7 @@ import java.io.File
 import java.io.IOException
 import android.os.Handler
 import android.os.Looper
+import kotlin.math.pow
 
 @UnstableApi
 internal fun PlaybackException.httpResponseError() = generateSequence<Throwable>(this) { it.cause }
@@ -167,6 +168,38 @@ class PlaybackService : MediaSessionService() {
     private var lastNowPlayingMs = 0L
     private val handler = Handler(Looper.getMainLooper())
     private var preparedNext = emptyList<String>()
+    private var normalizationJob: Job? = null
+    private var normalizationIds = emptyList<String>()
+    private var preparedVolumes = emptyMap<String, Float>()
+    private var trackStarted = false
+
+    private fun refreshNormalization(force: Boolean = false) {
+        val current = player.currentMediaItem ?: return
+        val start = player.currentMediaItemIndex.coerceAtLeast(0)
+        val ids = (start until minOf(player.mediaItemCount, start + 3))
+            .map { player.getMediaItemAt(it).mediaId }.distinct()
+        if (ids.isEmpty() || (!force && ids == normalizationIds)) return
+        normalizationIds = ids
+        normalizationJob?.cancel()
+        normalizationJob = scope.launch {
+            val result = try {
+                api.obj("music/normalization", "POST", JSONObject().put("video_ids", JSONArray(ids)))
+                    .getJSONObject("gain_db")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return@launch
+            }
+            preparedVolumes = ids.associateWith { id ->
+                val gain = result.optDouble(id)
+                if (gain.isFinite() && gain < 0) 10.0.pow(gain / 20).toFloat() else 1f
+            }
+            if (!trackStarted && player.currentMediaItem?.let(PlaybackQueue::entry) == PlaybackQueue.entry(current)) {
+                player.volume = preparedVolumes[current.mediaId] ?: 1f
+            }
+        }
+    }
+
     private fun prepareUpcoming() {
         val next = ((player.currentMediaItemIndex + 1).coerceAtLeast(0) until minOf(player.mediaItemCount, player.currentMediaItemIndex + 3))
             .map { player.getMediaItemAt(it).mediaId }.filter { !it.startsWith("jf_") }
@@ -241,6 +274,16 @@ class PlaybackService : MediaSessionService() {
                 recordProgress(activeItem)
                 listenedMs = 0; recordedMs = 0; lastTick = 0; activeDuration = 0; lastNowPlayingMs = 0
                 activeItem = item; playSession = java.util.UUID.randomUUID().toString()
+                // A gapless transition can stay in the playing state throughout.
+                trackStarted = player.isPlaying
+                player.volume = item?.mediaId?.let(preparedVolumes::get) ?: 1f
+                if (item == null) {
+                    normalizationJob?.cancel()
+                    normalizationIds = emptyList()
+                    preparedVolumes = emptyMap()
+                } else {
+                    refreshNormalization(force = true)
+                }
                 handler.post {
                     if (item != null && player.currentMediaItem?.let(PlaybackQueue::entry) != PlaybackQueue.entry(item)) return@post
                     // Consume in the service so background playback has the same queue semantics.
@@ -251,7 +294,12 @@ class PlaybackService : MediaSessionService() {
                     prepareUpcoming()
                 }
             }
-            override fun onTimelineChanged(timeline: Timeline, reason: Int) { handler.post { prepareUpcoming() } }
+            override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+                handler.post {
+                    prepareUpcoming()
+                    refreshNormalization()
+                }
+            }
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_ENDED) handler.post {
                     if (player.playbackState == Player.STATE_ENDED) { recordProgress(); player.clearMediaItems() }
@@ -260,6 +308,7 @@ class PlaybackService : MediaSessionService() {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (!isPlaying) recordProgress(activeItem)
                 else {
+                    trackStarted = true
                     val now = android.os.SystemClock.elapsedRealtime()
                     if (lastNowPlayingMs == 0L || now - lastNowPlayingMs >= 30_000) {
                         lastNowPlayingMs = now
@@ -294,6 +343,7 @@ class PlaybackService : MediaSessionService() {
         handler.removeCallbacksAndMessages(null)
         recordProgress()
         cancelSelection()
+        normalizationJob?.cancel()
         session?.release(); player.release(); cache.release()
         scope.cancel()
         super.onDestroy()

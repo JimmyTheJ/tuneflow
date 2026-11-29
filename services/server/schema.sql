@@ -177,6 +177,8 @@ CREATE TABLE IF NOT EXISTS system_settings (
   catalog_cache_retention_days INTEGER DEFAULT 7,
   catalog_cache_max_size_mb INTEGER,
   playlist_retention_days INTEGER NOT NULL DEFAULT 90,
+  normalization_enabled INTEGER NOT NULL DEFAULT 0,
+  normalization_target_lufs REAL NOT NULL DEFAULT -18,
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -196,6 +198,13 @@ CREATE TABLE IF NOT EXISTS audio_cache_entries (
   duration_sec INTEGER,
   has_video INTEGER NOT NULL DEFAULT 0,
   video_mime_type TEXT
+);
+
+CREATE TABLE IF NOT EXISTS audio_cache_loudness (
+  cache_entry_id INTEGER PRIMARY KEY REFERENCES audio_cache_entries(id) ON DELETE CASCADE,
+  revision TEXT NOT NULL,
+  integrated_lufs REAL,
+  true_peak_dbtp REAL
 );
 
 CREATE TABLE IF NOT EXISTS catalog_cache_entries (
@@ -259,7 +268,7 @@ CREATE TABLE IF NOT EXISTS library_tracks (
  item_id TEXT NOT NULL, title TEXT NOT NULL, artist TEXT, album TEXT, album_id TEXT,
  album_artist TEXT, disc_number INTEGER, track_number INTEGER,
  duration_sec INTEGER, container TEXT, image_id TEXT, explicit INTEGER NOT NULL DEFAULT 0,
- recording_mbid TEXT, generation TEXT NOT NULL, PRIMARY KEY(user_id,item_id)
+ recording_mbid TEXT, normalization_gain_db REAL, generation TEXT NOT NULL, PRIMARY KEY(user_id,item_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_library_album ON library_tracks(user_id,album_id);

@@ -1,5 +1,10 @@
 import { create } from "zustand";
-import { disconnectEq, installEqAudioContextKeepAlive } from "@/lib/eqAudioGraph";
+import {
+  disconnectEq,
+  installEqAudioContextKeepAlive,
+  setDirectPlaybackVolume,
+  setNormalizationGain,
+} from "@/lib/eqAudioGraph";
 import { getResolvedEqForCurrentTrack, syncEqPlayback } from "@/lib/eqSync";
 import { api } from "@/lib/api";
 import { ListeningSession } from "@/lib/listening";
@@ -135,6 +140,7 @@ function applyVolume(
   volume: number,
   selection: StreamSelection,
 ): void {
+  setDirectPlaybackVolume(media, volume);
   void syncEqPlayback(media);
   if (media instanceof HTMLVideoElement) {
     const clamped = Math.max(0, Math.min(1, volume));
@@ -774,6 +780,7 @@ async function loadMediaAt(
 ): Promise<HTMLMediaElement | null> {
   const mediaUrl = buildMediaUrl(stream, selection, track);
   const media = createMediaElement(mediaUrl, selection);
+  setNormalizationGain(media, selection.video ? null : stream.normalization_gain_db);
   applyVolume(media, get().volume, selection);
   attachMediaListeners(media, track, generation, set, get);
 
@@ -992,6 +999,20 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
           options?.resumeSec ?? 0,
         );
       } else {
+        if (!resolvedSelection.video) {
+          const videoId = playableIdFromStream(stream);
+          const abort = new AbortController();
+          const timer = window.setTimeout(() => abort.abort(), 400);
+          const update = await api.getNormalizationGains([videoId], abort.signal)
+            .catch(() => null)
+            .finally(() => window.clearTimeout(timer));
+          if (!isActiveGeneration(generation)) {
+            disposeMedia(pendingMedia);
+            return;
+          }
+          if (update) stream = { ...stream, normalization_gain_db: update.gain_db[videoId] ?? null };
+        }
+        setNormalizationGain(pendingMedia, resolvedSelection.video ? null : stream.normalization_gain_db);
         applyVolume(pendingMedia, get().volume, resolvedSelection);
         attachMediaListeners(pendingMedia, track, generation, set, get);
         if ((options?.resumeSec ?? 0) > 0) {
@@ -1206,6 +1227,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       const generation = getPlayGeneration();
 
       attachMediaListeners(orphan, track, generation, set, get);
+      setNormalizationGain(orphan, streamSelection.video ? null : snapshot?.stream?.normalization_gain_db);
       applyVolume(orphan, state.volume, streamSelection);
       setRuntimeMedia(orphan);
 

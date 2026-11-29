@@ -145,6 +145,23 @@ Android retains five-second Media3 preloading and prepares the next two YouTube
 stream URLs, including after queue edits. Playback starts from the streamed
 response; it does not wait for a whole-track download.
 
+### Volume normalization
+
+System administrators can enable **Volume normalization** in Settings on web or
+Android and set the server-wide target (default **−18 LUFS**). It starts disabled.
+TuneFlow attenuates loud tracks with a fixed playback gain to preserve each
+recording's dynamics. Streaming, downloads, and both audio caches keep their
+original bytes.
+
+For Jellyfin, run its **Audio Normalization** task for libraries with loudness
+scanning enabled, then run **Sync library** in TuneFlow to import the available
+measurements or ReplayGain. TuneFlow measures complete YouTube audio files that
+enter the server cache or are requested from it. The first listen can start before
+analysis finishes. Results are reused across playlists and users of that cache.
+Tracks with no measurement play at their original level. YouTube video uses a
+separate audio rendition and plays at its original level. Web normalization
+depends on the browser's support for software volume control.
+
 Jellyfin passwords are used only for authentication. The resulting access token
 is encrypted at rest using a key derived from `JWT_SECRET` and never sent to clients.
 Library indexing is scoped to the linked Jellyfin user. Playback remains in Tuneflow,

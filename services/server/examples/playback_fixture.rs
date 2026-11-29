@@ -11,6 +11,12 @@ use serde_json::json;
 use tuneflow_server::{App, Config, auth, db, jellyfin};
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let port: u16 = std::env::var("TUNEFLOW_FIXTURE_PORT")
+        .unwrap_or_else(|_| "18010".into())
+        .parse()?;
+    let upstream_port = port
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("Invalid fixture port"))?;
     // Reuse this binary as a deterministic extractor; device tests never contact YouTube.
     let arguments = std::env::args().collect::<Vec<_>>();
     if arguments.iter().any(|arg| arg == "--dump-single-json") {
@@ -18,7 +24,7 @@ async fn main() -> anyhow::Result<()> {
             .map(|(id, name)| json!({
                 "id":id, "title":format!("{name} — a full length live performance with a deliberately long video title for information view testing"),
                 "artist":"Fixture artist", "uploader":"Fixture uploader", "channel_id":"UCfixture",
-                "duration":60, "url":"http://127.0.0.1:18011/source", "ext":"wav"
+                "duration":60, "url":format!("http://127.0.0.1:{upstream_port}/source"), "ext":"wav"
             }));
         let request = arguments.last().map(String::as_str).unwrap_or("");
         let output = if request.starts_with("ytsearch") {
@@ -32,7 +38,11 @@ async fn main() -> anyhow::Result<()> {
         println!("{output}");
         return Ok(());
     }
-    let dir = std::env::temp_dir().join("tuneflow-playback-fixture");
+    let dir = std::env::temp_dir().join(if port == 18010 {
+        "tuneflow-playback-fixture".into()
+    } else {
+        format!("tuneflow-playback-fixture-{port}")
+    });
     tokio::fs::create_dir_all(&dir).await?;
     let wav = dir.join("tone.wav");
     let samples = 8000_u32 * 45;
@@ -58,7 +68,7 @@ async fn main() -> anyhow::Result<()> {
     let file = wav.clone();
     let youtube_audio = wav.clone();
     let upstream=Router::new().route("/Users/AuthenticateByName",post(||async{Json(json!({"AccessToken":"fixture-only","User":{"Id":"cccccccccccccccccccccccccccccccc","Name":"Fixture"}}))}))
- .route("/Items",get(||async{Json(json!({"TotalRecordCount":2,"Items":[{"Id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","Name":"Fixture One","Artists":["Tuneflow tests"],"Album":"Native playback tests","AlbumId":"dddddddddddddddddddddddddddddddd","Container":"wav","RunTimeTicks":450000000,"Type":"Audio"},{"Id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","Name":"Fixture Two","Artists":["Tuneflow tests"],"Album":"Native playback tests","AlbumId":"dddddddddddddddddddddddddddddddd","Container":"wav","RunTimeTicks":450000000,"Type":"Audio"}]}))}))
+ .route("/Items",get(||async{Json(json!({"TotalRecordCount":2,"Items":[{"Id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","Name":"Fixture One","NormalizationGain":-12.0,"Artists":["Tuneflow tests"],"Album":"Native playback tests","AlbumId":"dddddddddddddddddddddddddddddddd","Container":"wav","RunTimeTicks":450000000,"Type":"Audio"},{"Id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","Name":"Fixture Two","NormalizationGain":2.0,"Artists":["Tuneflow tests"],"Album":"Native playback tests","AlbumId":"dddddddddddddddddddddddddddddddd","Container":"wav","RunTimeTicks":450000000,"Type":"Audio"}]}))}))
  .route("/Users/{uid}/Items/{id}",get(||async{Json(json!({"Type":"Audio"}))}))
  .route("/Audio/{id}/stream",get(move|Path(_):Path<String>,request:Request<Body>|{let file=file.clone();async move{tower_http::services::ServeFile::new(file).try_call(request).await.unwrap().into_response()}}));
     let upstream = upstream.route(
@@ -74,7 +84,7 @@ async fn main() -> anyhow::Result<()> {
             }
         }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:18011").await?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", upstream_port)).await?;
     let base = format!("http://{}", listener.local_addr()?);
     tokio::spawn(async move {
         axum::serve(listener, upstream).await.unwrap();
@@ -155,9 +165,9 @@ async fn main() -> anyhow::Result<()> {
                 }
             },
         ));
-    println!("Synthetic playback fixture listening on 127.0.0.1:18010");
+    println!("Synthetic playback fixture listening on 127.0.0.1:{port}");
     axum::serve(
-        tokio::net::TcpListener::bind("127.0.0.1:18010").await?,
+        tokio::net::TcpListener::bind(("127.0.0.1", port)).await?,
         router,
     )
     .await?;

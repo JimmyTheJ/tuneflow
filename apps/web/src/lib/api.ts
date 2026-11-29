@@ -10,6 +10,7 @@ import type {
   Household,
   LikeEntry,
   LlmStatus,
+  NormalizationSettings,
   ParentalSettings,
   ParentPinEnforced,
   ParentPinStatus,
@@ -336,6 +337,13 @@ export const api = {
   unlinkScrobbler: (provider: string) =>
     request<void>(`/api/scrobbler/${provider}`, { method: "DELETE" }),
   cacheStats: () => request<CacheStats>("/api/admin/cache/stats"),
+  getNormalizationSettings: () => request<NormalizationSettings>("/api/admin/normalization"),
+  updateNormalizationSettings: (settings: NormalizationSettings) =>
+    request<NormalizationSettings>("/api/admin/normalization", { method: "PUT", body: settings }),
+  getNormalizationGains: (videoIds: string[], signal: AbortSignal) =>
+    request<{ gain_db: Record<string, number | null> }>("/api/music/normalization", {
+      method: "POST", body: { video_ids: videoIds }, signal,
+    }),
   getCacheSettings: () => request<CacheSettings>("/api/admin/cache/settings"),
   updateCacheSettings: (settings: Partial<CacheSettings>) =>
     request<CacheSettings>("/api/admin/cache/settings", { method: "PUT", body: settings }),

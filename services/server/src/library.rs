@@ -278,6 +278,7 @@ pub async fn handle(
             }
             json!({"groups":grouped,"artists":[],"next_page":null,"effective_options":options,"explanation":{"messages":[if youtube{"YouTube discovery"}else{"Your Jellyfin library"}]},"search_advanced_hidden":c.as_ref().is_some_and(|v|v["search_advanced_hidden"]==true)})
         }
+        ("POST", "music/normalization") => crate::normalization::playback_gains(s, u, &b).await?,
         ("POST", "music/prepare") => {
             auth::enforce(s, u, None, false).await?;
             let ids = b["video_ids"]

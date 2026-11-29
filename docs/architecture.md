@@ -52,6 +52,8 @@ Additional endpoints:
 | `GET /api/music/search?q=...&source=library` | Fast, local default search |
 | `GET /api/music/search?q=...&source=youtube` | Explicit, bounded external discovery |
 | `POST /api/music/prepare` | Prepare up to two upcoming `video_ids` |
+| `POST /api/music/normalization` | Look up playback gain for up to three `video_ids` |
+| `GET/PUT /api/admin/normalization` | Read or update the system administrator's loudness policy |
 | `GET /api/admin/metrics` | Request/failure counts, resolver timing totals, cache counts |
 
 All library and playback endpoints require an active Tuneflow account. Media URLs
@@ -85,6 +87,25 @@ transfers up to 128 MiB are persisted. Partial-range reads are forwarded directl
 a range that covers the whole file may also populate the cache. Cache disablement
 still permits progressive playback. Retention and size policy are configured through
 the existing cache administration API. Completed files are served with range support.
+
+Normalization uses a fixed LUFS target across mixed queues. The server reuses
+each Jellyfin track's indexed normalization metadata. On-demand YouTube analysis
+uses FFmpeg to read integrated loudness and true peak from completed cache files.
+One background analysis runs at a time, with up to three waiting and a 60-second
+deadline per analysis. The server stores measurements in SQLite against the
+cached file revision and derives the gain at playback, so target changes reuse
+existing results. It caps gain at
+unity and uses a −1 dBTP ceiling when true peak is measured. EQ and device effects
+can independently alter the final peak.
+
+The web player uses the audio stream's gain metadata and keeps it independent
+of the volume slider and EQ. Android requests gain for the current and next two
+tracks including when media comes from its local cache. Unmeasured tracks can
+start immediately, and the client keeps a single gain for the audible track.
+Per-playlist analysis would duplicate work across overlapping queues and make
+the same track change gain when moved between playlists. For album playback, a
+future album mode can apply one shared album gain to preserve track-to-track
+level differences in the mastering.
 
 Jellyfin originals are currently streamed directly. Devices must support the source
 codec. This implementation does not negotiate Jellyfin transcoding profiles or report

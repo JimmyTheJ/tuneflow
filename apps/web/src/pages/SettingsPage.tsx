@@ -9,6 +9,7 @@ import {
   Shield,
   Users,
   Trash2,
+  Volume2,
 } from "lucide-react";
 import { JellyfinSettings } from "@/components/JellyfinSettings";
 import { PinModal } from "@/components/PinModal";
@@ -287,6 +288,9 @@ export function SettingsPage() {
               </SettingsLink>
               <SettingsLink to="/admin/cache" icon={Database}>
                 Cache management
+              </SettingsLink>
+              <SettingsLink to="/admin/normalization" icon={Volume2}>
+                Volume normalization
               </SettingsLink>
               <SettingsLink to="/admin/users/deleted" icon={Trash2}>
                 Deleted accounts

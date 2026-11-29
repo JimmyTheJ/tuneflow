@@ -294,6 +294,12 @@ export type StreamInfo = Track & {
   video_mime_type?: string | null;
   has_video?: boolean;
   playable_video_id?: string | null;
+  normalization_gain_db?: number | null;
+};
+
+export type NormalizationSettings = {
+  enabled: boolean;
+  target_lufs: number;
 };
 
 export type PlayHistoryEntry = Track & {

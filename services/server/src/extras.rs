@@ -304,6 +304,8 @@ async fn admin(s: &Shared, path: &str, q: &Params, m: &Method, b: Value) -> Resu
         );
     }
     match (m.as_str(), path) {
+        ("GET", "admin/normalization") => Ok(json!(crate::normalization::settings(s).await?)),
+        ("PUT", "admin/normalization") => crate::normalization::update_settings(s, b).await,
         ("GET", "admin/cache/settings") => {
             db::one(&s.db, "SELECT * FROM system_settings WHERE id=1", vec![]).await
         }

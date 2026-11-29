@@ -12,8 +12,24 @@ type MediaGraph = {
 let audioContext: AudioContext | null = null;
 const graphs = new WeakMap<HTMLMediaElement, MediaGraph>();
 const elementSources = new WeakMap<HTMLMediaElement, MediaElementAudioSourceNode>();
+const normalizationGains = new WeakMap<HTMLMediaElement, number>();
 let shouldKeepAudioContextRunning: (() => boolean) | null = null;
 let keepAliveInstalled = false;
+
+export function setNormalizationGain(media: HTMLMediaElement, gainDb: number | null | undefined): void {
+  normalizationGains.set(media, typeof gainDb === "number" && Number.isFinite(gainDb)
+    ? dbToLinear(Math.min(gainDb, 0))
+    : 1);
+}
+
+function playbackVolume(media: HTMLMediaElement, volume: number, preampDb = 0): number {
+  const output = Math.max(0, Math.min(1, volume * dbToLinear(preampDb)));
+  return output * (normalizationGains.get(media) ?? 1);
+}
+
+export function setDirectPlaybackVolume(media: HTMLMediaElement, volume: number): void {
+  if (!graphs.has(media)) media.volume = playbackVolume(media, volume);
+}
 
 function getContext(): AudioContext {
   if (!audioContext) {
@@ -124,14 +140,14 @@ export async function connectEq(
   preampDb: number,
   enabled: boolean,
 ): Promise<void> {
-  await resumeContext();
-
   let graph = graphs.get(media);
   if (!enabled && !graph) {
-    media.volume = volume;
+    media.volume = playbackVolume(media, volume);
     return;
   }
 
+  await resumeContext();
+  graph = graphs.get(media);
   if (!graph) {
     graph = createGraph(media);
     graphs.set(media, graph);
@@ -149,18 +165,17 @@ export async function connectEq(
     filter.gain.value = band.gainDb;
   });
 
-  const output = Math.max(0, Math.min(1, volume * dbToLinear(effectivePreamp)));
-  graph.gain.gain.value = output;
+  graph.gain.gain.value = playbackVolume(media, volume, effectivePreamp);
 }
 
 export async function setEqVolume(media: HTMLMediaElement | null, volume: number, preampDb: number): Promise<void> {
   if (!media) return;
   const graph = graphs.get(media);
   if (!graph) {
-    media.volume = volume;
+    media.volume = playbackVolume(media, volume);
     return;
   }
-  graph.gain.gain.value = Math.max(0, Math.min(1, volume * dbToLinear(preampDb)));
+  graph.gain.gain.value = playbackVolume(media, volume, preampDb);
 }
 
 export function disposeEqContext(): void {

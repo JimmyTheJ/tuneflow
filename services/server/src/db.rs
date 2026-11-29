@@ -118,6 +118,7 @@ pub async fn init(db: &SqlitePool) -> Result<()> {
         ("album_artist", "TEXT"),
         ("disc_number", "INTEGER"),
         ("track_number", "INTEGER"),
+        ("normalization_gain_db", "REAL"),
     ] {
         if !columns.iter().any(|column| text(column, "name") == name) {
             sqlx::query(&format!(
