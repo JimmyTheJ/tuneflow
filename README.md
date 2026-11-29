@@ -295,6 +295,10 @@ cd apps/android
 ./gradlew assembleRelease lintRelease
 ```
 
+Increment both `versionName` and `versionCode` in `apps/android/app/build.gradle.kts`
+before distributing a build with code changes. Name the signed APK using its version
+name, for example `tuneflow-native-0.4.12-release.apk`.
+
 Release signing reads `~/.android/keystores/tuneflow-release.properties` by default.
 Use `-PtuneflowSigningProperties=/absolute/path/to/signing.properties` to override
 it. The properties file contains `storeFile` (an absolute PKCS12 keystore path),
