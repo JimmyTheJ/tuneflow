@@ -44,6 +44,24 @@ CREATE TABLE IF NOT EXISTS users (
   UNIQUE(household_id,username)
 );
 
+CREATE TABLE IF NOT EXISTS device_sessions (
+  token_hash TEXT PRIMARY KEY NOT NULL,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS device_sessions_user ON device_sessions(user_id);
+CREATE INDEX IF NOT EXISTS device_sessions_expiry ON device_sessions(expires_at);
+
+CREATE TRIGGER IF NOT EXISTS revoke_device_sessions_after_user_change
+AFTER UPDATE OF password_hash, is_active, deleted_at ON users
+WHEN OLD.password_hash IS NOT NEW.password_hash
+  OR OLD.is_active IS NOT NEW.is_active
+  OR OLD.deleted_at IS NOT NEW.deleted_at
+BEGIN
+  DELETE FROM device_sessions WHERE user_id = OLD.id;
+END;
+
 CREATE TABLE IF NOT EXISTS user_channel_pins (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,

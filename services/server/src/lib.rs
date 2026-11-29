@@ -214,6 +214,13 @@ async fn dispatch(
     if path == "auth/login" && method == Method::POST {
         return auth::login(&s, b, &h).await;
     }
+    if method == Method::POST {
+        match path {
+            "auth/device/refresh" => return auth::refresh_device(&s, &b).await,
+            "auth/device/revoke" => return auth::revoke_device(&s, &b).await,
+            _ => {}
+        }
+    }
     if let Some(slug) = path.strip_prefix("households/public/")
         && method == Method::GET
     {

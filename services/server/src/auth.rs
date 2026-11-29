@@ -5,14 +5,18 @@ use crate::{
 };
 use axum::{
     Json,
-    http::{HeaderMap, Method, StatusCode},
+    http::{HeaderMap, Method, StatusCode, header::CACHE_CONTROL},
     response::{IntoResponse, Response},
 };
 use chrono::{Timelike, Utc};
 use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+const DEVICE_SESSION_LIFETIME: i64 = 90 * 86400;
 
 #[derive(Serialize, Deserialize)]
 struct Claims {
@@ -20,8 +24,18 @@ struct Claims {
     exp: i64,
     #[serde(default)]
     media: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device: Option<String>,
 }
 pub fn token(s: &Shared, uid: i64, media: Option<String>) -> Result<String> {
+    access_token(s, uid, media, None)
+}
+fn access_token(
+    s: &Shared,
+    uid: i64,
+    media: Option<String>,
+    device: Option<String>,
+) -> Result<String> {
     let life = if media.is_some() { 3600 } else { 7 * 86400 };
     encode(
         &Header::default(),
@@ -29,6 +43,7 @@ pub fn token(s: &Shared, uid: i64, media: Option<String>) -> Result<String> {
             sub: uid.to_string(),
             exp: Utc::now().timestamp() + life,
             media,
+            device,
         },
         &EncodingKey::from_secret(s.config.jwt_secret.as_bytes()),
     )
@@ -76,10 +91,22 @@ pub async fn authenticate(s: &Shared, h: &HeaderMap, q: &Params, path: &str) -> 
         .sub
         .parse::<i64>()
         .map_err(|_| ApiError(StatusCode::UNAUTHORIZED, "Invalid session".into()))?;
+    if let Some(device) = c.device {
+        let active: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM device_sessions WHERE token_hash=? AND user_id=? AND expires_at>unixepoch())",
+        )
+        .bind(device)
+        .bind(uid)
+        .fetch_one(&s.db)
+        .await?;
+        if !active {
+            return Err(expired_device_session());
+        }
+    }
     user(s, uid).await
 }
 pub async fn user(s: &Shared, uid: i64) -> Result<Value> {
-    let mut u=db::one(&s.db,"SELECT u.*,h.name AS household_name,h.slug AS household_slug FROM users u LEFT JOIN households h ON h.id=u.household_id WHERE u.id=? AND u.is_active=1 AND u.deleted_at IS NULL",vec![json!(uid)]).await.map_err(|_|ApiError(StatusCode::UNAUTHORIZED,"Account unavailable".into()))?;
+    let mut u=db::optional(&s.db,"SELECT u.*,h.name AS household_name,h.slug AS household_slug FROM users u LEFT JOIN households h ON h.id=u.household_id WHERE u.id=? AND u.is_active=1 AND u.deleted_at IS NULL",vec![json!(uid)]).await?.ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED,"Account unavailable".into()))?;
     let profiles=db::all(&s.db,"SELECT r.* FROM role_profiles r JOIN user_role_assignments a ON a.role_profile_id=r.id WHERE a.user_id=?",vec![json!(uid)]).await?;
     let mut permissions = vec![];
     for r in &profiles {
@@ -163,7 +190,7 @@ pub async fn setup(s: &Shared, b: Value, _h: &HeaderMap) -> Result<Response> {
     let hash = password_hash(required(&b, "password", 72)?).await?;
     let mut tx = s.db.begin().await?;
     // A single INSERT SELECT is the setup gate, including concurrent requests.
-    let r=sqlx::query("INSERT INTO users(username,display_name,password_hash,household_id,is_root_admin,is_active) SELECT ?,?,?,(SELECT id FROM households WHERE is_system=1 LIMIT 1),1,1 WHERE NOT EXISTS(SELECT 1 FROM users)").bind(username).bind(name).bind(hash).execute(&mut *tx).await?;
+    let r=sqlx::query("INSERT INTO users(username,display_name,password_hash,household_id,is_root_admin,is_active) SELECT ?,?,?,(SELECT id FROM households WHERE is_system=1 LIMIT 1),1,1 WHERE NOT EXISTS(SELECT 1 FROM users)").bind(username).bind(name).bind(&hash).execute(&mut *tx).await?;
     if r.rows_affected() != 1 {
         return Err(ApiError(
             StatusCode::CONFLICT,
@@ -172,7 +199,7 @@ pub async fn setup(s: &Shared, b: Value, _h: &HeaderMap) -> Result<Response> {
     }
     tx.commit().await?;
     let uid = r.last_insert_rowid();
-    Ok((StatusCode::CREATED,Json(json!({"access_token":token(s,uid,None)?,"token_type":"bearer","user":user(s,uid).await?}))).into_response())
+    sign_in_response(s, StatusCode::CREATED, user(s, uid).await?, &hash, &b).await
 }
 pub async fn login(s: &Shared, b: Value, _h: &HeaderMap) -> Result<Response> {
     let username = required(&b, "username", 80)?.to_lowercase();
@@ -199,16 +226,87 @@ pub async fn login(s: &Shared, b: Value, _h: &HeaderMap) -> Result<Response> {
             "Invalid household, username, or password".into(),
         ));
     }
-    let uid = id(&row.unwrap());
+    let row = row.unwrap();
+    let uid = id(&row);
     let u = user(s, uid).await?;
     s.limits
         .lock()
         .await
         .remove(&format!("login:{household}:{username}"));
-    Ok(
-        Json(json!({"access_token":token(s,uid,None)?,"token_type":"bearer","user":u}))
-            .into_response(),
+    sign_in_response(s, StatusCode::OK, u, text(&row, "password_hash"), &b).await
+}
+
+async fn sign_in_response(
+    s: &Shared,
+    status: StatusCode,
+    u: Value,
+    password_hash: &str,
+    body: &Value,
+) -> Result<Response> {
+    let uid = id(&u);
+    let mut response = json!({"token_type":"bearer","user":u});
+    let device = if body["remember_device"] == true {
+        let secret = Uuid::new_v4().to_string();
+        let hash = refresh_hash(&secret);
+        sqlx::query("DELETE FROM device_sessions WHERE expires_at<=unixepoch()")
+            .execute(&s.db)
+            .await?;
+        let inserted = sqlx::query(
+            "INSERT INTO device_sessions(token_hash,user_id,expires_at)
+             SELECT ?,id,unixepoch()+? FROM users WHERE id=? AND password_hash=? AND is_active=1 AND deleted_at IS NULL",
+        )
+        .bind(&hash)
+        .bind(DEVICE_SESSION_LIFETIME)
+        .bind(uid)
+        .bind(password_hash)
+        .execute(&s.db)
+        .await?;
+        if inserted.rows_affected() == 0 {
+            return Err(expired_device_session());
+        }
+        response["refresh_token"] = json!(secret);
+        Some(hash)
+    } else {
+        None
+    };
+    response["access_token"] = json!(access_token(s, uid, None, device)?);
+    Ok((status, [(CACHE_CONTROL, "no-store")], Json(response)).into_response())
+}
+
+fn refresh_hash(secret: &str) -> String {
+    format!("{:x}", Sha256::digest(secret))
+}
+
+fn expired_device_session() -> ApiError {
+    ApiError(StatusCode::UNAUTHORIZED, "Sign in again to continue".into())
+}
+
+pub async fn refresh_device(s: &Shared, body: &Value) -> Result<Response> {
+    let hash = refresh_hash(&required(body, "refresh_token", 64)?);
+    let uid: i64 = sqlx::query_scalar(
+        "UPDATE device_sessions SET expires_at=unixepoch()+?
+         WHERE token_hash=? AND expires_at>unixepoch() RETURNING user_id",
     )
+    .bind(DEVICE_SESSION_LIFETIME)
+    .bind(&hash)
+    .fetch_optional(&s.db)
+    .await?
+    .ok_or_else(expired_device_session)?;
+    let access = access_token(s, uid, None, Some(hash))?;
+    Ok((
+        [(CACHE_CONTROL, "no-store")],
+        Json(json!({"access_token":access,"token_type":"bearer"})),
+    )
+        .into_response())
+}
+
+pub async fn revoke_device(s: &Shared, body: &Value) -> Result<Response> {
+    let hash = refresh_hash(&required(body, "refresh_token", 64)?);
+    sqlx::query("DELETE FROM device_sessions WHERE token_hash=?")
+        .bind(hash)
+        .execute(&s.db)
+        .await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 pub async fn handle(
     s: &Shared,

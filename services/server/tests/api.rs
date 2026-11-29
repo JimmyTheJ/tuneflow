@@ -109,6 +109,141 @@ async fn setup_login_and_legacy_bcrypt_work() {
         401
     );
 }
+
+#[tokio::test]
+async fn remembered_device_sessions_refresh_and_revoke_independently() {
+    let (_dir, s, app) = test_app().await;
+    let web = setup(&app).await;
+    let sign_in = |remember| {
+        request(
+            &app,
+            "POST",
+            "/api/auth/login",
+            "",
+            json!({"household_slug":"system","username":"root","password":"password123","remember_device":remember}),
+        )
+    };
+    let access = |body: &Value| body["access_token"].as_str().unwrap().to_owned();
+    let refresh = |body: &Value| json!({"refresh_token":body["refresh_token"]});
+    assert!(sign_in(false).await.1.get("refresh_token").is_none());
+    let (status, phone) = sign_in(true).await;
+    assert_eq!(status, 200);
+    let (status, tablet) = sign_in(true).await;
+    assert_eq!(status, 200);
+    assert_ne!(phone["refresh_token"], tablet["refresh_token"]);
+    assert_eq!(
+        request(
+            &app,
+            "GET",
+            "/api/auth/me",
+            phone["refresh_token"].as_str().unwrap(),
+            json!({})
+        )
+        .await
+        .0,
+        401
+    );
+
+    let (status, renewed) = request(
+        &app,
+        "POST",
+        "/api/auth/device/refresh",
+        "",
+        refresh(&phone),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        request(&app, "GET", "/api/auth/me", &access(&renewed), json!({}))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        request(&app, "POST", "/api/auth/device/revoke", "", refresh(&phone))
+            .await
+            .0,
+        204
+    );
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            "/api/auth/device/refresh",
+            "",
+            refresh(&phone)
+        )
+        .await
+        .0,
+        401
+    );
+    assert_eq!(
+        request(&app, "GET", "/api/auth/me", &access(&renewed), json!({}))
+            .await
+            .0,
+        401
+    );
+    assert_eq!(
+        request(&app, "GET", "/api/auth/me", &access(&tablet), json!({}))
+            .await
+            .0,
+        200
+    );
+
+    db::exec(
+        &s.db,
+        "UPDATE device_sessions SET expires_at=unixepoch()",
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            "/api/auth/device/refresh",
+            "",
+            refresh(&tablet)
+        )
+        .await
+        .0,
+        401
+    );
+    let (status, phone) = sign_in(true).await;
+    assert_eq!(status, 200);
+    db::exec(
+        &s.db,
+        "UPDATE users SET password_hash='new-hash' WHERE id=1",
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            "/api/auth/device/refresh",
+            "",
+            refresh(&phone)
+        )
+        .await
+        .0,
+        401
+    );
+    assert_eq!(
+        request(&app, "GET", "/api/auth/me", &access(&phone), json!({}))
+            .await
+            .0,
+        401
+    );
+    assert_eq!(
+        request(&app, "GET", "/api/auth/me", &web, json!({}))
+            .await
+            .0,
+        200
+    );
+}
+
 #[tokio::test]
 async fn playlists_roles_and_households_are_isolated() {
     let (_d, s, app) = test_app().await;

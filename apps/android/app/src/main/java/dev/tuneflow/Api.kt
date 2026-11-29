@@ -1,7 +1,11 @@
 package dev.tuneflow
 
+import android.util.Base64
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import okhttp3.*
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
@@ -48,15 +52,51 @@ data class Track(val id: String, val title: String, val artist: String, val dura
     }
 }
 class ApiException(val status: Int, message: String) : IOException(message)
-class Api(private val session: Session, private val fixedToken: String? = null, private val fixedServer: String? = null) {
-    private val http = OkHttpClient.Builder().connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS).callTimeout(35, TimeUnit.SECONDS).build()
+internal class Api(
+    private val server: String,
+    private val session: Session? = null,
+    private val account: DeviceAccount? = null,
+    private val legacyAccess: String? = null,
+) {
+    constructor(session: Session, account: DeviceAccount) : this(account.server, session, account)
+
+    suspend fun bearer(): String {
+        if (legacyAccess != null) return legacyAccess
+        val saved = session?.credentials(checkNotNull(account)) ?: throw signInRequired()
+        if (saved.refresh.isNotEmpty() && expiresSoon(saved.access)) return refresh(saved.access)
+        return saved.access
+    }
+
+    private suspend fun refresh(rejected: String): String = refreshLock.withLock {
+        val profile = account ?: throw signInRequired()
+        val store = checkNotNull(session)
+        val saved = store.credentials(profile) ?: throw signInRequired()
+        if (saved.access != rejected) return@withLock saved.access
+        if (saved.refresh.isEmpty()) throw signInRequired()
+        val response = obj("auth/device/refresh", "POST", JSONObject().put("refresh_token", saved.refresh), authenticated = false)
+        store.updateAccess(profile, saved, response.getString("access_token"))
+    }
+
+    private fun expiresSoon(token: String): Boolean = runCatching {
+        val payload = Base64.decode(token.split('.')[1], Base64.URL_SAFE)
+        val expiry = JSONObject(String(payload, Charsets.UTF_8)).getLong("exp")
+        expiry <= System.currentTimeMillis() / 1000 + 60
+    }.getOrDefault(false)
+
     suspend fun call(path: String, method: String = "GET", body: JSONObject? = null, authenticated: Boolean = true): String {
-        val base = fixedServer ?: session.server
-        require(base.startsWith("http://") || base.startsWith("https://")) { "Enter the Tuneflow server address" }
-        require(BuildConfig.DEBUG || base.startsWith("https://")) { "Release builds require an HTTPS Tuneflow server" }
+        val base = serverAddress(server)
+        val access = if (authenticated) bearer() else null
+        try {
+            return request(base, path, method, body, access)
+        } catch (e: ApiException) {
+            if (e.status != 401 || access == null || account == null) throw e
+            return request(base, path, method, body, refresh(access))
+        }
+    }
+
+    private suspend fun request(base: String, path: String, method: String, body: JSONObject?, token: String?): String {
         val request = Request.Builder().url("$base/api/$path")
-        if (authenticated) request.header("Authorization", "Bearer ${fixedToken ?: session.token}")
+        if (token != null) request.header("Authorization", "Bearer $token")
         request.method(method, if (method in listOf("POST", "PUT", "PATCH")) (body ?: JSONObject()).toString().toRequestBody("application/json".toMediaType()) else null)
         val call = http.newCall(request.build())
         return suspendCancellableCoroutine { continuation ->
@@ -65,7 +105,12 @@ class Api(private val session: Session, private val fixedToken: String? = null, 
                 override fun onFailure(call: Call, e: IOException) { if (continuation.isActive) continuation.resumeWithException(e) }
                 override fun onResponse(call: Call, response: Response) {
                     response.use {
-                        val result = response.body.string()
+                        val result = try {
+                            response.body.string()
+                        } catch (e: IOException) {
+                            if (continuation.isActive) continuation.resumeWithException(e)
+                            return
+                        }
                         if (!continuation.isActive) return
                         if (response.isSuccessful) continuation.resume(result)
                         else continuation.resumeWithException(ApiException(response.code,
@@ -77,5 +122,23 @@ class Api(private val session: Session, private val fixedToken: String? = null, 
     }
     suspend fun obj(path: String, method: String = "GET", body: JSONObject? = null, authenticated: Boolean = true) = JSONObject(call(path, method, body, authenticated))
     suspend fun array(path: String) = JSONArray(call(path))
-    companion object { fun encode(value: String): String = java.net.URLEncoder.encode(value, "UTF-8") }
+    companion object {
+        private val refreshLock = Mutex()
+        private val http = OkHttpClient.Builder().connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS).callTimeout(35, TimeUnit.SECONDS)
+            .followRedirects(false).build()
+
+        private fun signInRequired() = ApiException(401, "Sign in again to continue")
+
+        fun serverAddress(value: String): String {
+            val url = requireNotNull(value.trim().toHttpUrlOrNull()) { "Enter the Tuneflow server address, including https://" }
+            require(url.username.isEmpty() && url.password.isEmpty() && url.query == null && url.fragment == null) {
+                "Enter the server address without credentials, a query, or a fragment"
+            }
+            require(BuildConfig.DEBUG || url.isHttps) { "Tuneflow requires an HTTPS server" }
+            return url.toString().trimEnd('/')
+        }
+
+        fun encode(value: String): String = java.net.URLEncoder.encode(value, "UTF-8")
+    }
 }

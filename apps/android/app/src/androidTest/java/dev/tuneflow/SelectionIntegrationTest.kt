@@ -14,6 +14,7 @@ import androidx.media3.session.SessionToken
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.google.common.util.concurrent.ListenableFuture
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -31,6 +32,12 @@ class SelectionIntegrationTest {
     @Test fun selectionDoesNotResumePausedAudioAndLibrarySupersedesBufferingWithoutDuplicates() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
+        val accounts = Session(context)
+        val priorAccount = accounts.active
+        val testAccount = accounts.save("http://127.0.0.1:1", JSONObject()
+            .put("access_token", "selection-fixture")
+            .put("user", JSONObject().put("id", 1).put("username", "Selection").put("household_slug", "test")))
+        accounts.activate(testAccount)
         val audio = File(context.cacheDir, "selection-test.wav")
         val samples = ByteArray(44 + 8000 * 2 * 45)
         ByteBuffer.wrap(samples).order(ByteOrder.LITTLE_ENDIAN).apply {
@@ -113,6 +120,8 @@ class SelectionIntegrationTest {
             release.countDown(); server.close(); responder.join(1000)
             instrumentation.runOnMainSync { player.stop(); player.clearMediaItems(); player.release(); MediaController.releaseFuture(connection) }
             audio.delete()
+            accounts.remove(testAccount)
+            if (priorAccount != null) accounts.activate(priorAccount)
         }
     }
 }

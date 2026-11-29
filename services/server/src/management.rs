@@ -232,9 +232,11 @@ async fn assign_profiles(
     for pid in ids {
         let r=db::one(&s.db,"SELECT * FROM role_profiles WHERE id=? AND (is_global=1 OR owner_household_id=? OR is_public=1)",vec![pid.clone(),household.clone()]).await?;
         if r["permissions"].as_array().is_some_and(|ps| {
-            ps.iter()
-                .filter_map(Value::as_str)
-                .any(|p| !auth::has(u, p))
+            ps.iter().filter_map(Value::as_str).any(|p| {
+                !auth::has(u, p)
+                    && !(p == "subject_to_parental_controls"
+                        && auth::has(u, "manage_parental_controls"))
+            })
         }) {
             return Err(ApiError::forbidden(
                 "Cannot grant permissions you do not have",

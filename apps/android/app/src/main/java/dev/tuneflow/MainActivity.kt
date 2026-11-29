@@ -1,10 +1,14 @@
 package dev.tuneflow
 
 import android.Manifest
+import android.accounts.AccountAuthenticatorResponse
+import android.accounts.AccountManager
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ComponentName
+import android.content.Intent
+import android.content.res.ColorStateList
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.BitmapFactory
@@ -15,7 +19,9 @@ import android.os.*
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
+import android.text.method.PasswordTransformationMethod
 import android.view.*
+import android.view.autofill.AutofillManager
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import android.widget.*
@@ -37,7 +43,13 @@ class MainActivity : Activity() {
     private lateinit var session: Session
     private lateinit var api: Api
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var accountScope = newAccountScope()
     private var screenJob: Job? = null
+    private var accountJob: Job? = null
+    private var activeAccount: DeviceAccount? = null
+    private var pendingAccountAdd: AccountAuthenticatorResponse? = null
+    private var authDialog: AlertDialog? = null
+    private var requestedNotifications = false
     private var controller: MediaController? = null
     private var controllerFuture: com.google.common.util.concurrent.ListenableFuture<MediaController>? = null
     private var user = JSONObject()
@@ -56,7 +68,9 @@ class MainActivity : Activity() {
     private var sheetRepeat: TextView? = null
     private var sheetAddToPlaylist: ImageView? = null
     private var lastRenderedTab = ""
-    private fun searchHistory() = SearchHistory(this, "${session.server}|${session.userId}")
+    private val accountServer: String get() = activeAccount?.server.orEmpty()
+    private val accountStorageKey: String get() = "$accountServer|${activeAccount?.userId.orEmpty()}"
+    private fun searchHistory() = SearchHistory(this, accountStorageKey)
     private var sheetTitle: TextView? = null
     private var sheetArtist: TextView? = null
     private var sheetArtwork: ImageView? = null
@@ -78,7 +92,6 @@ class MainActivity : Activity() {
     private val artistSummaries = mutableMapOf<String, Pair<Int, Int>>()
     private val tick = Handler(Looper.getMainLooper())
     private var resumed = false
-
     private val background = Color.rgb(12, 14, 18)
     private val surface = Color.rgb(29, 32, 38)
     private val mint = Color.rgb(80, 216, 143)
@@ -88,7 +101,10 @@ class MainActivity : Activity() {
     }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        session = Session(this); api = Api(session)
+        session = Session(this)
+        session.pruneRemovedAccounts()
+        activeAccount = session.active
+        readAccountRequest(intent)
         readSharedPlaylist(intent)
         window.decorView.setOnApplyWindowInsetsListener { view, insets ->
             if (Build.VERSION.SDK_INT >= 30) {
@@ -101,16 +117,23 @@ class MainActivity : Activity() {
             }
             insets
         }
-        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 10)
         if (Build.VERSION.SDK_INT >= 33) onBackInvokedDispatcher.registerOnBackInvokedCallback(
             OnBackInvokedDispatcher.PRIORITY_DEFAULT, OnBackInvokedCallback { navigateBack() })
-        if (session.token.isEmpty()) loginScreen() else restore()
+        restore()
         tick.post(pulse)
     }
     override fun onResume() {
         super.onResume()
         resumed = true
+        session.pruneRemovedAccounts()
+        val before = activeAccount
+        if (before != null && session.active?.androidAccount != before.androidAccount) {
+            accountJob?.cancel()
+            authDialog?.dismiss()
+            resetAccountState()
+            activeAccount = null
+            loginScreen(adding = pendingAccountAdd != null)
+        }
     }
 
     override fun onPause() {
@@ -118,9 +141,40 @@ class MainActivity : Activity() {
         super.onPause()
     }
 
-    override fun onNewIntent(intent: android.content.Intent) {
-        super.onNewIntent(intent); setIntent(intent); readSharedPlaylist(intent)
-        if (navigationEnabled) offerSharedPlaylist()
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        readSharedPlaylist(intent)
+        if (readAccountRequest(intent)) {
+            if (navigationEnabled) openAddAccount()
+            else if (activeAccount == null && accountJob?.isActive != true) loginScreen(adding = true)
+        } else if (navigationEnabled) {
+            offerSharedPlaylist()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun readAccountRequest(intent: Intent): Boolean {
+        if (intent.action != AccountAuthenticatorService.ADD_ACCOUNT) return false
+        val response = if (Build.VERSION.SDK_INT >= 33) {
+            intent.getParcelableExtra(AccountManager.KEY_ACCOUNT_AUTHENTICATOR_RESPONSE, AccountAuthenticatorResponse::class.java)
+        } else {
+            intent.getParcelableExtra<Parcelable>(AccountManager.KEY_ACCOUNT_AUTHENTICATOR_RESPONSE) as? AccountAuthenticatorResponse
+        } ?: return false
+        pendingAccountAdd = response
+        response.onRequestContinued()
+        return true
+    }
+
+    private fun completeAccountRequest(account: DeviceAccount? = null) {
+        val response = pendingAccountAdd ?: return
+        pendingAccountAdd = null
+        intent.removeExtra(AccountManager.KEY_ACCOUNT_AUTHENTICATOR_RESPONSE)
+        if (account == null) response.onError(AccountManager.ERROR_CODE_CANCELED, "Canceled")
+        else response.onResult(Bundle().apply {
+            putString(AccountManager.KEY_ACCOUNT_NAME, account.androidAccount.name)
+            putString(AccountManager.KEY_ACCOUNT_TYPE, account.androidAccount.type)
+        })
     }
     private fun readSharedPlaylist(intent: android.content.Intent) {
         if (intent.action == android.content.Intent.ACTION_SEND) {
@@ -134,13 +188,38 @@ class MainActivity : Activity() {
         sharedSpotifyLink = null
         importSpotify(link)
     }
+    private fun newAccountScope() = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
+
     private fun restore() {
-        navigationEnabled = false; frame("Connecting")
-        scope.launch {
-            try { user = api.obj("auth/me"); connectPlayer(); home() }
-            catch (e: Exception) {
-                if (e is ApiException && e.status == 401) { session.clear(); loginScreen() }
-                else { content.removeAllViews(); label(e.message ?: "Server unavailable"); action("Retry") { restore() }; action("Server settings") { loginScreen() } }
+        val saved = activeAccount
+        val old = if (saved == null) session.legacy() else null
+        if (saved == null && old == null) {
+            loginScreen(adding = pendingAccountAdd != null)
+            return
+        }
+        navigationEnabled = false
+        backAction = null
+        frame("Connecting")
+        runAccountAction(onError = { error ->
+            content.removeAllViews()
+            label(error.message ?: "Server unavailable")
+            action("Retry") { restore() }
+            if (saved == null) addAuthLink("Sign in") { loginScreen() }
+        }) {
+            try {
+                if (saved != null) {
+                    val current = Api(session, saved).obj("auth/me")
+                    enterAccount(saved, current)
+                } else if (old != null) {
+                    val current = Api(old.server, legacyAccess = old.access).obj("auth/me")
+                    val migrated = session.save(Api.serverAddress(old.server),
+                        JSONObject().put("access_token", old.access).put("user", current))
+                    enterAccount(migrated, current)
+                }
+            } catch (e: ApiException) {
+                if (e.status != 401) throw e
+                if (old != null) session.discardLegacy()
+                loginScreen(profile = saved)
             }
         }
     }
@@ -156,6 +235,11 @@ class MainActivity : Activity() {
         titleView = TextView(this).apply { text = title; textSize = 26f; setTextColor(Color.WHITE); setTypeface(null, Typeface.BOLD); maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }
         heading.addView(titleView, LinearLayout.LayoutParams(0, dp(52), 1f))
         if (navigationEnabled && (detail || tab != "Home")) heading.addView(iconButton("⌂", "Go home") { tab = "Home"; home() }, LinearLayout.LayoutParams(dp(48), dp(48)))
+        if (navigationEnabled || (!detail && session.savedAccounts().isNotEmpty())) {
+            val description = if (navigationEnabled) "Switch account" else "Saved accounts"
+            heading.addView(imageButton(R.drawable.ic_account, description, mint) { showAccounts() },
+                LinearLayout.LayoutParams(dp(48), dp(48)))
+        }
         root.addView(heading)
         val scroll = ScrollView(this).apply { isFillViewport = true }
         content = box(16); scroll.addView(content)
@@ -198,43 +282,365 @@ class MainActivity : Activity() {
         })
         field.setOnEditorActionListener { _, _, _ -> pending?.let(handler::removeCallbacks); run(); field.clearFocus(); true }
     }
-    private fun launchWork(block: suspend () -> Unit) { scope.launch { try { block() } catch (e: CancellationException) { throw e } catch (e: Exception) { showError(e) } } }
+    private fun launchWork(block: suspend () -> Unit) { accountScope.launch { try { block() } catch (e: CancellationException) { throw e } catch (e: Exception) { showError(e) } } }
     private fun showError(e: Exception) { AlertDialog.Builder(this).setTitle("Tuneflow").setMessage(e.message ?: "Request failed").setPositiveButton("OK", null).show() }
-    private fun loginScreen() {
-        screenJob?.cancel(); navigationEnabled = false; frame("Tuneflow")
-        label("Your music. Your household.")
-        val server = input("Tuneflow server URL", session.server)
-        val household = input("Household", session.household)
-        val username = input("Username")
-        val password = input("Password", secret = true)
-        action("Sign in") {
-            launchWork {
-                session.server = server.text.toString(); session.household = household.text.toString().trim().lowercase()
-                val response = api.obj("auth/login", "POST", JSONObject().put("household_slug", session.household).put("username", username.text.toString()).put("password", password.text.toString()), false)
-                acceptSession(response)
+    private fun runAccountAction(onError: (Exception) -> Unit = ::showError, work: suspend () -> Unit) {
+        if (accountJob?.isActive == true) return
+        scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                work()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                onError(e)
+            }
+        }.also { accountJob = it; it.start() }
+    }
+
+    private fun loginScreen(
+        profile: DeviceAccount? = null,
+        adding: Boolean = false,
+        unlock: Boolean = false,
+        setup: Boolean = false,
+        initialServer: String = profile?.server ?: session.lastServer,
+    ) {
+        screenJob?.cancel()
+        navigationEnabled = false
+        backAction = if (setup || adding || (profile != null && activeAccount?.androidAccount != profile.androidAccount)) {
+            {
+                getSystemService(AutofillManager::class.java)?.cancel()
+                if (setup) loginScreen(adding = adding, initialServer = initialServer)
+                else {
+                    completeAccountRequest()
+                    if (activeAccount != null && ::api.isInitialized) home()
+                    else loginScreen(profile = activeAccount)
+                }
+            }
+        } else null
+        frame("Tuneflow", detail = backAction != null)
+        content.isFocusableInTouchMode = true
+        val heading = when {
+            setup -> "Create administrator"
+            unlock -> "Unlock account"
+            profile != null -> "Sign in again"
+            adding -> "Add account"
+            else -> "Sign in"
+        }
+        content.addView(text(heading, 32f).apply {
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, dp(8), 0, dp(18))
+            if (Build.VERSION.SDK_INT >= 28) isAccessibilityHeading = true
+        })
+        if (profile != null) {
+            content.addView(text(profile.displayName, 20f))
+            label("${profile.username} · ${profile.household}\n${profile.server}")
+        }
+        val server = if (profile == null) input("Server address", initialServer).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+        } else null
+        val household = if (profile == null && !setup) input("Household", session.lastHousehold).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+        } else null
+        val displayName = if (setup) input("Display name") else null
+        val username = if (profile == null) input("Username").apply {
+            id = R.id.auth_username
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            setAutofillHints(if (setup) "newUsername" else View.AUTOFILL_HINT_USERNAME)
+        } else null
+        val password = loginPassword(autofill = !unlock, setup = setup)
+        val error = text("", 14f, Color.rgb(255, 155, 155)).apply {
+            visibility = View.GONE
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        content.addView(error)
+        val submit = Button(this).apply {
+            text = if (setup) "Create administrator" else if (unlock) "Unlock" else "Sign in"
+            isAllCaps = false
+            setTextColor(Color.rgb(12, 30, 19))
+            setTypeface(null, Typeface.BOLD)
+            textSize = 16f
+            background = rounded(mint)
+        }
+        content.addView(submit, LinearLayout.LayoutParams(-1, dp(52)).apply { topMargin = dp(6) })
+        val signIn = {
+            if (accountJob?.isActive != true) {
+                submit.isEnabled = false
+                error.visibility = View.GONE
+                runAccountAction(onError = {
+                    error.text = it.message ?: "Could not sign in"
+                    error.visibility = View.VISIBLE
+                }) {
+                    try {
+                        val address = Api.serverAddress(server?.text?.toString() ?: initialServer)
+                        val login = profile?.username ?: username?.text?.toString().orEmpty().trim()
+                        val slug = profile?.household ?: household?.text?.toString().orEmpty().trim()
+                        require(login.isNotBlank()) { "Enter your username" }
+                        if (!setup) require(slug.isNotBlank()) { "Enter your household" }
+                        require(password.text.isNotEmpty()) { "Enter your password" }
+                        val body = JSONObject().put("username", login)
+                            .put("password", password.text.toString()).put("remember_device", true)
+                        if (setup) {
+                            val name = displayName?.text?.toString().orEmpty().trim()
+                            require(name.isNotBlank()) { "Enter a display name" }
+                            body.put("display_name", name)
+                            val status = Api(address).obj("auth/setup-status", authenticated = false)
+                            check(status.optBoolean("needs_setup")) { "This server is already set up. Sign in with your household." }
+                        } else {
+                            body.put("household_slug", slug)
+                        }
+                        val path = if (setup) "auth/setup" else "auth/login"
+                        val response = Api(address).obj(path, "POST", body, authenticated = false)
+                        val signedIn = response.getJSONObject("user")
+                        if (profile != null) check(signedIn.getLong("id").toString() == profile.userId) {
+                            "This account has changed. Add it again from the account picker."
+                        }
+                        val previous = session.savedAccounts().firstOrNull {
+                            it.server == address && it.userId == signedIn.getLong("id").toString()
+                        }?.let(session::credentials)?.refresh.orEmpty()
+                        val account = session.save(address, response)
+                        getSystemService(AutofillManager::class.java)?.commit()
+                        (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
+                            .hideSoftInputFromWindow(password.windowToken, 0)
+                        password.text.clear()
+                        completeAccountRequest(account)
+                        enterAccount(account, signedIn)
+                        if (previous.isNotEmpty() && previous != response.optString("refresh_token")) {
+                            scope.launch { revokeSession(address, previous) }
+                        }
+                    } finally {
+                        submit.isEnabled = true
+                    }
+                }
+            }
+            Unit
+        }
+        submit.setOnClickListener { signIn() }
+        password.setOnEditorActionListener { _, action, _ ->
+            if (action != android.view.inputmethod.EditorInfo.IME_ACTION_DONE) false
+            else { signIn(); true }
+        }
+        if (profile == null && !setup) {
+            addAuthLink("Set up a new server") {
+                loginScreen(adding = adding, setup = true, initialServer = server?.text?.toString().orEmpty())
             }
         }
-        action("Set up a new server") {
-            session.server = server.text.toString()
-            launchWork {
-                val status = api.obj("auth/setup-status", authenticated = false)
-                if (!status.optBoolean("needs_setup")) throw IllegalStateException("This server is already set up. Sign in with your household.")
-                val form = box(); val name = input("Display name", target = form)
-                AlertDialog.Builder(this@MainActivity).setTitle("Create administrator").setView(form)
-                    .setPositiveButton("Create") { _, _ -> launchWork {
-                        val response = api.obj("auth/setup", "POST", JSONObject().put("username", username.text.toString()).put("password", password.text.toString()).put("display_name", name.text.toString()), false)
-                        session.household = "system"; acceptSession(response)
-                    } }.setNegativeButton("Cancel", null).show()
+        if (adding && backAction == null) addAuthLink("Cancel") { completeAccountRequest(); loginScreen() }
+        content.requestFocus()
+    }
+
+    private fun loginPassword(autofill: Boolean, setup: Boolean): EditText {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded()
+        }
+        content.addView(row, LinearLayout.LayoutParams(-1, dp(54)).apply { bottomMargin = dp(10) })
+        val password = EditText(this).apply {
+            id = R.id.auth_password
+            isSaveEnabled = false
+            hint = "Password"
+            setSingleLine(true)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            typeface = Typeface.DEFAULT
+            setTextColor(Color.WHITE)
+            setHintTextColor(secondary)
+            background = null
+            setPadding(dp(16), 0, 0, 0)
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+            if (autofill) setAutofillHints(if (setup) "newPassword" else View.AUTOFILL_HINT_PASSWORD)
+            else importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+        }
+        row.addView(password, LinearLayout.LayoutParams(0, -1, 1f))
+        val visibility = ImageButton(this).apply {
+            setImageResource(R.drawable.ic_visibility)
+            imageTintList = ColorStateList.valueOf(secondary)
+            background = null
+            contentDescription = "Show password"
+            setOnClickListener {
+                val reveal = password.transformationMethod is PasswordTransformationMethod
+                password.transformationMethod = if (reveal) null else PasswordTransformationMethod.getInstance()
+                password.setSelection(password.text.length)
+                setImageResource(if (reveal) R.drawable.ic_visibility_off else R.drawable.ic_visibility)
+                contentDescription = if (reveal) "Hide password" else "Show password"
+            }
+        }
+        row.addView(visibility, LinearLayout.LayoutParams(dp(52), dp(52)))
+        return password
+    }
+
+    private fun addAuthLink(title: String, run: () -> Unit) {
+        content.addView(Button(this, null, android.R.attr.borderlessButtonStyle).apply {
+            text = title
+            isAllCaps = false
+            setTextColor(mint)
+            setOnClickListener { if (accountJob?.isActive != true) run() }
+        }, LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(8) })
+    }
+
+    private fun showAccounts() {
+        if (accountJob?.isActive == true) return
+        val saved = session.savedAccounts().sortedWith(compareBy({ it.displayName.lowercase() }, { it.server }, { it.household }))
+        val current = activeAccount
+        val rows = object : ArrayAdapter<DeviceAccount>(this, android.R.layout.simple_list_item_2, android.R.id.text1, saved) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val row = super.getView(position, convertView, parent)
+                val account = getItem(position) ?: return row
+                val active = current?.androidAccount == account.androidAccount
+                row.findViewById<TextView>(android.R.id.text1).text =
+                    if (active) "${account.displayName} · Current" else account.displayName
+                row.findViewById<TextView>(android.R.id.text2).text =
+                    "${account.username} · ${account.household} · ${account.server}"
+                return row
+            }
+        }
+        showAuthDialog(AlertDialog.Builder(this).setTitle("Switch account")
+            .setAdapter(rows) { _, index -> selectAccount(saved[index]) }
+            .setPositiveButton("Add account") { _, _ -> openAddAccount() }
+            .setNegativeButton("Cancel", null))
+    }
+
+    private fun selectAccount(target: DeviceAccount) {
+        val current = activeAccount
+        if (target.androidAccount == current?.androidAccount) {
+            if (!navigationEnabled && ::api.isInitialized) home()
+            return
+        }
+        afterParentApproval(onSourceUnavailable = { loginScreen(profile = target, unlock = true) }) { sourceUser, pinVerified ->
+            val targetUser = try {
+                Api(session, target).obj("auth/me")
+            } catch (e: ApiException) {
+                if (e.status != 401) throw e
+                loginScreen(profile = target, unlock = true)
+                return@afterParentApproval
+            }
+            val canUsePin = pinVerified && target.server == current?.server &&
+                targetUser.optString("household_slug") == sourceUser?.optString("household_slug") &&
+                !targetUser.optBoolean("is_root_admin")
+            val enteringChild = sourceUser != null && hasPermission(targetUser, "subject_to_parental_controls") &&
+                (pinVerified || !hasPermission(sourceUser, "subject_to_parental_controls"))
+            if (canUsePin || enteringChild) {
+                enterAccount(target, targetUser)
+            } else {
+                loginScreen(profile = target, unlock = true)
             }
         }
     }
-    private fun acceptSession(response: JSONObject) {
-        playGeneration++; playerSheet?.dismiss(); letterLibraryStates.clear()
-        controller?.stop(); controller?.clearMediaItems()
-        controllerFuture?.let { MediaController.releaseFuture(it) }; controllerFuture = null; controller = null
-        stopService(android.content.Intent(this, PlaybackService::class.java))
-        session.token = response.getString("access_token"); user = response.getJSONObject("user"); session.userId = user.getLong("id").toString()
-        connectPlayer(); home()
+
+    private fun openAddAccount() = afterParentApproval { _, _ -> loginScreen(adding = true) }
+
+    private fun afterParentApproval(
+        signingOut: Boolean = false,
+        onSourceUnavailable: (() -> Unit)? = null,
+        proceed: suspend (JSONObject?, Boolean) -> Unit,
+    ) {
+        runAccountAction {
+            val current = activeAccount
+            if (current == null) {
+                proceed(null, false)
+                return@runAccountAction
+            }
+            val currentApi = Api(session, current)
+            val sourceUser = try {
+                currentApi.obj("auth/me")
+            } catch (e: java.io.IOException) {
+                if (onSourceUnavailable == null) throw e
+                onSourceUnavailable()
+                return@runAccountAction
+            }
+            val supervised = hasPermission(sourceUser, "subject_to_parental_controls")
+            val enforced = (signingOut || supervised) &&
+                currentApi.obj("auth/parent-pin/enforced").optBoolean("enforced")
+            if (!enforced) {
+                proceed(sourceUser, false)
+                return@runAccountAction
+            }
+            val form = box()
+            val pin = parentPinField("Parent PIN", form)
+            val dialog = showAuthDialog(AlertDialog.Builder(this).setTitle("Parent PIN").setView(form)
+                .setPositiveButton("Continue", null).setNegativeButton("Cancel") { _, _ -> completeAccountRequest() })
+            val submit = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            submit.setOnClickListener {
+                runAccountAction(onError = {
+                    pin.error = it.message ?: "Could not verify the PIN"
+                }) {
+                    submit.isEnabled = false
+                    try {
+                        val result = currentApi.obj("auth/verify-parent-pin", "POST", JSONObject().put("pin", pin.text.toString()))
+                        if (!result.optBoolean("valid")) {
+                            pin.error = "Incorrect PIN"
+                        } else {
+                            pin.text.clear()
+                            dialog.dismiss()
+                            proceed(sourceUser, true)
+                        }
+                    } finally {
+                        submit.isEnabled = true
+                    }
+                }
+            }
+            dialog.setOnCancelListener {
+                accountJob?.cancel()
+                completeAccountRequest()
+            }
+        }
+    }
+
+    private fun showAuthDialog(builder: AlertDialog.Builder): AlertDialog = builder.create().also { dialog ->
+        authDialog?.dismiss()
+        authDialog = dialog
+        dialog.setOnDismissListener { if (authDialog === dialog) authDialog = null }
+        dialog.show()
+    }
+
+    private fun enterAccount(account: DeviceAccount, signedIn: JSONObject) {
+        if (activeAccount?.androidAccount != account.androidAccount) resetAccountState()
+        session.activate(account)
+        activeAccount = account
+        api = Api(session, account)
+        user = signedIn
+        connectPlayer()
+        home()
+        if (pendingAccountAdd != null) {
+            root.post { if (pendingAccountAdd != null && navigationEnabled) openAddAccount() }
+        } else if (!requestedNotifications && Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestedNotifications = true
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 10)
+        }
+    }
+
+    private fun resetAccountState() {
+        accountScope.cancel()
+        accountScope = newAccountScope()
+        screenJob = null
+        playGeneration++
+        playerSheet?.dismiss()
+        controller?.stop()
+        controller?.clearMediaItems()
+        controllerFuture?.let { MediaController.releaseFuture(it) }
+        controllerFuture = null
+        controller = null
+        stopService(Intent(this, PlaybackService::class.java))
+        browseQueries.clear()
+        letterLibraryStates.clear()
+        artistAlbumFilters.clear()
+        artistAlbumOffsets.clear()
+        artistSongOffsets.clear()
+        artistSummaries.clear()
+        lastRenderedTab = ""
+        tab = "Home"
+    }
+
+    private suspend fun revokeSession(server: String, refresh: String) {
+        try {
+            Api(server).call("auth/device/revoke", "POST", JSONObject().put("refresh_token", refresh), authenticated = false)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: java.io.IOException) {
+            // The account is also removed locally when the server cannot be reached.
+        }
     }
     private fun connectPlayer() {
         if (controllerFuture != null) return
@@ -258,6 +664,7 @@ class MainActivity : Activity() {
             }).buildAsync()
         controllerFuture = future
         future.addListener({
+            if (controllerFuture !== future) return@addListener
             runCatching { controller = future.get(); updatePlayer() }.onFailure { showError(Exception("Could not connect to playback service", it)) }
         }, Executor { runOnUiThread(it) })
     }
@@ -296,7 +703,7 @@ class MainActivity : Activity() {
         label("Welcome back, ${user.optString("display_name", "music lover")}")
         val recent = box(0); content.addView(recent)
         val lists = box(0); content.addView(lists)
-        screenJob = scope.launch {
+        screenJob = accountScope.launch {
             try {
                 recent.addView(text("Recently played", 21f).apply { setTypeface(null, Typeface.BOLD) })
                 val tracks = api.array("history?limit=12").objects().map(Track::from).distinctBy { it.id }
@@ -324,6 +731,7 @@ class MainActivity : Activity() {
         navigateBack()
     }
     private fun navigateBack() {
+        if (!navigationEnabled) accountJob?.cancel()
         when {
             backAction != null -> backAction?.invoke()
             navigationEnabled && tab != "Home" -> { tab = "Home"; home() }
@@ -364,7 +772,7 @@ class MainActivity : Activity() {
         view.tag = address
         view.setImageDrawable(null)
         if (address.isBlank()) { view.setImageResource(R.drawable.ic_music); return }
-        scope.launch {
+        accountScope.launch {
             val bitmap = withContext(Dispatchers.IO) { runCatching {
                 val conn = java.net.URL(address).openConnection().apply { connectTimeout = 5000; readTimeout = 5000 }
                 conn.getInputStream().use { BitmapFactory.decodeStream(it) }
@@ -562,7 +970,7 @@ class MainActivity : Activity() {
                 history.draft = value; history.record(value); query.clearFocus()
                 (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager).hideSoftInputFromWindow(query.windowToken, 0)
                 screenJob?.cancel(); results.removeAllViews(); label("Searching YouTube…", results); drawSuggestions()
-                screenJob = scope.launch {
+                screenJob = accountScope.launch {
                     try {
                         val response = api.obj("music/search?source=youtube&q=${Api.encode(value)}&limit=25")
                         displayed = response.getJSONArray("groups").objects().map { Track.from(it.getJSONObject("primary")) }
@@ -597,7 +1005,7 @@ class MainActivity : Activity() {
         }
         val artwork = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP; background = rounded(Color.rgb(55, 59, 63), 8) }
         row.addView(artwork, LinearLayout.LayoutParams(dp(if (details) 54 else 42), dp(if (details) 54 else 42)))
-        loadArtwork(artwork, track.artwork.takeIf { it.isNotBlank() }?.let { if (it.startsWith('/')) session.server + it else it })
+        loadArtwork(artwork, track.artwork.takeIf { it.isNotBlank() }?.let { if (it.startsWith('/')) accountServer + it else it })
         val labels = box(0).apply { setPadding(dp(10), 0, 0, 0) }
         labels.addView(text(title, if (details) 16f else 15f).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END; setPadding(0, 0, 0, 0) })
         labels.addView(text(track.blocked.ifEmpty { subtitle }, 12f, secondary).apply { maxLines = if (details) 2 else 1; ellipsize = android.text.TextUtils.TruncateAt.END; setPadding(0, 0, 0, 0) })
@@ -608,15 +1016,15 @@ class MainActivity : Activity() {
     }
     private fun item(track: Track, stream: JSONObject? = null): MediaItem {
         val artworkPath = track.artwork
-        val artwork = artworkPath.takeIf { it.isNotEmpty() }?.let { Uri.parse(if (it.startsWith('/')) session.server + it else it) }
+        val artwork = artworkPath.takeIf { it.isNotEmpty() }?.let { Uri.parse(if (it.startsWith('/')) accountServer + it else it) }
         val path = stream?.optString("audio_url").orEmpty()
         val url = when {
-            path.startsWith('/') -> session.server + path
+            path.startsWith('/') -> accountServer + path
             path.startsWith("https://") || path.startsWith("http://") -> path
-            else -> "${session.server}/api/music/audio/${Api.encode(track.id)}"
+            else -> "$accountServer/api/music/audio/${Api.encode(track.id)}"
         }
         val builder = MediaItem.Builder().setMediaId(track.id).setUri(url)
-            .setCustomCacheKey("${session.server}|${session.userId}|${track.id}")
+            .setCustomCacheKey("$accountStorageKey|${track.id}")
             .setMediaMetadata(MediaMetadata.Builder().setTitle(track.title).setArtist(track.artist).setArtworkUri(artwork)
                 .setExtras(Bundle().apply { putString("track_json", track.json().toString()) }).build())
         stream?.optString("mime_type")?.takeIf { it.isNotBlank() && it != "null" }?.let(builder::setMimeType)
@@ -651,7 +1059,7 @@ class MainActivity : Activity() {
         if (!singles || selected.id.startsWith("jf_")) startPlayback(null)
         else {
             playingTitle?.text = "Preparing YouTube audio · ${selected.title}"
-            scope.launch { try {
+            accountScope.launch { try {
                 val stream = api.obj("music/stream/${Api.encode(selected.id)}")
                 startPlayback(stream)
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
@@ -817,7 +1225,7 @@ class MainActivity : Activity() {
                     val tile = box(10).apply { background = rounded() }
                     val art = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP; background = rounded(Color.rgb(55, 59, 63), 10) }
                     tile.addView(art, LinearLayout.LayoutParams(-1, dp(112)))
-                    loadArtwork(art, group.artwork.takeIf { it.isNotBlank() }?.let { if (it.startsWith('/')) session.server + it else it })
+                    loadArtwork(art, group.artwork.takeIf { it.isNotBlank() }?.let { if (it.startsWith('/')) accountServer + it else it })
                     tile.addView(text(group.title, 16f))
                     tile.addView(text(group.subtitle, 13f, secondary))
                     tile.setOnClickListener { open(group) }
@@ -832,7 +1240,7 @@ class MainActivity : Activity() {
                 row.background = rounded(); row.setPadding(dp(8), dp(4), dp(4), dp(4))
                 val art = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP; background = rounded(Color.rgb(55, 59, 63), 8) }
                 row.addView(art, LinearLayout.LayoutParams(dp(48), dp(48)))
-                loadArtwork(art, group.artwork.takeIf { it.isNotBlank() }?.let { if (it.startsWith('/')) session.server + it else it })
+                loadArtwork(art, group.artwork.takeIf { it.isNotBlank() }?.let { if (it.startsWith('/')) accountServer + it else it })
                 val descriptions = box(0).apply { setPadding(dp(10), 0, 0, 0) }
                 descriptions.addView(text(group.title, 15f).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END; setPadding(0, 0, 0, 0) })
                 if (viewMode(section) == "Details") descriptions.addView(text(group.detail, 12f, secondary).apply { maxLines = 2; setPadding(0, 0, 0, 0) })
@@ -891,7 +1299,7 @@ class MainActivity : Activity() {
                     val tile = box(10).apply { background = rounded() }
                     val art = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP; background = rounded(Color.rgb(55, 59, 63), 10) }
                     tile.addView(art, LinearLayout.LayoutParams(-1, dp(112)))
-                    loadArtwork(art, track.artwork.takeIf { it.isNotBlank() }?.let { if (it.startsWith('/')) session.server + it else it })
+                    loadArtwork(art, track.artwork.takeIf { it.isNotBlank() }?.let { if (it.startsWith('/')) accountServer + it else it })
                     tile.addView(text(track.title, 16f))
                     tile.addView(text(listOf(track.artist, track.album).filter { it.isNotBlank() }.joinToString(" · "), 12f, secondary))
                     if (track.incorrectMatch) tile.addView(text("Incorrect recording flagged", 12f, mint))
@@ -1041,7 +1449,7 @@ class MainActivity : Activity() {
         val overflowSlot = FrameLayout(this)
         toolbar.addView(overflowSlot, LinearLayout.LayoutParams(dp(56), dp(56)))
         content.addView(toolbar, LinearLayout.LayoutParams(-1, dp(56)).apply { bottomMargin = dp(12) })
-        screenJob = scope.launch { try {
+        screenJob = accountScope.launch { try {
             val playlist = if (playlistId != null) api.obj(path) else null
             if (playlist != null) titleView.text = playlist.optString("name", title)
             if (playlist?.optString("source_type") == "spotify") {
@@ -1122,7 +1530,7 @@ class MainActivity : Activity() {
                 val url = SpotifyLinks.fromSharedText(link.text.toString())
                 if (url == null) { link.error = "Enter a Spotify playlist link"; return@setOnClickListener }
                 dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = false
-                scope.launch { try {
+                accountScope.launch { try {
                     val body = JSONObject().put("provider", "spotify").put("url", url).put("name", name.text.toString().trim())
                         .put("visibility", if (family.isChecked) "household" else "private").put("youtube_fallback", youtube.isChecked)
                     val job = api.obj("imports", "POST", body)
@@ -1141,7 +1549,7 @@ class MainActivity : Activity() {
         content.addView(bar)
         label("You can leave this screen. The server continues importing; return through Import history.")
         val result = box(0); content.addView(result)
-        screenJob = scope.launch { try {
+        screenJob = accountScope.launch { try {
             while (true) {
                 val job = api.obj("imports/$jobId")
                 status.text = job.optString("message", "Importing…")
@@ -1171,7 +1579,7 @@ class MainActivity : Activity() {
     }
     private fun importHistory() {
         screenJob?.cancel(); backAction = { home() }; frame("Import history", detail = true)
-        screenJob = scope.launch { try {
+        screenJob = accountScope.launch { try {
             val jobs = api.array("imports").objects()
             if (jobs.isEmpty()) label("No playlist imports yet")
             for (job in jobs) action("${job.optString("requested_name").takeUnless { it == "null" || it.isBlank() } ?: "Spotify playlist"} · ${job.optString("status")}") {
@@ -1201,7 +1609,7 @@ class MainActivity : Activity() {
         var search: Job? = null
         fun load() {
             search?.cancel(); results.removeAllViews(); label("Searching…", results)
-            search = scope.launch { try {
+            search = accountScope.launch { try {
                 val term = query.text.toString().trim()
                 val suffix = if (term.isBlank() || term == defaultQuery) "" else "?q=${Api.encode(term)}"
                 val response = api.obj("${track.matchPath}/alternatives$suffix")
@@ -1272,14 +1680,15 @@ class MainActivity : Activity() {
                 api.call("playlists", "POST", JSONObject().put("name", name.text.toString()).put("visibility", if (family.isChecked) "household" else "private")); home()
             } }.setNegativeButton("Cancel", null).show()
         }
-        screenJob = scope.launch { try {
+        screenJob = accountScope.launch { try {
             for (p in api.array("playlists").objects()) action("${p.optString("name")} · ${p.optInt("track_count")} tracks") { showTracks(p.getString("name"), "playlists/${p.getLong("id")}", p.getLong("id")) }
             label("Household playlists")
             for (p in api.array("playlists?scope=household").objects()) action(p.optString("name")) { showTracks(p.getString("name"), "playlists/${p.getLong("id")}", p.getLong("id")) }
         } catch (e: CancellationException) { throw e } catch (e: Exception) { showError(e) } }
     }
     private fun settings() {
-        label("Signed in as ${user.optString("display_name")} · ${session.household}")
+        label("Signed in as ${user.optString("display_name")} · ${activeAccount?.household.orEmpty()}")
+        action("Switch account") { showAccounts() }
         val remember = Switch(this).apply {
             text = "Keep YouTube search and results"; setTextColor(Color.WHITE)
             isChecked = searchHistory().rememberResults
@@ -1290,19 +1699,23 @@ class MainActivity : Activity() {
         label("Keep your last YouTube results when switching pages. Turn off to clear them when leaving YouTube.")
         action("Library & playback") { libraryPlaybackSettings() }
         if (permission("manage_household_members")) action("Family members") { family() }
+        if (permission("set_parent_pin")) action("Parent PIN") { editParentPin() }
         if (user.optBoolean("is_root_admin")) {
             action("Volume normalization") { normalizationSettings() }
             action("Create household") { createHousehold() }
         }
-        action("Sign out") { launchWork {
-            val enforced = api.obj("auth/parent-pin/enforced").optBoolean("enforced")
-            if (enforced) {
-                val form = box(); val pin = input("Parent PIN", secret = true, target = form)
-                AlertDialog.Builder(this@MainActivity).setTitle("Parent PIN").setView(form).setPositiveButton("Continue") { _, _ -> launchWork {
-                    if (api.obj("auth/verify-parent-pin", "POST", JSONObject().put("pin", pin.text.toString())).optBoolean("valid")) logout() else throw IllegalStateException("Incorrect PIN")
-                } }.setNegativeButton("Cancel", null).show()
-            } else logout()
-        } }
+        action("Sign out") {
+            afterParentApproval(signingOut = true) { _, _ ->
+                val account = activeAccount ?: return@afterParentApproval
+                val refresh = session.credentials(account)?.refresh.orEmpty()
+                resetAccountState()
+                session.remove(account)
+                activeAccount = null
+                user = JSONObject()
+                loginScreen()
+                if (refresh.isNotEmpty()) scope.launch { revokeSession(account.server, refresh) }
+            }
+        }
     }
     private fun normalizationSettings() = launchWork {
         val settings = api.obj("admin/normalization")
@@ -1316,10 +1729,10 @@ class MainActivity : Activity() {
             inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_SIGNED or InputType.TYPE_NUMBER_FLAG_DECIMAL
             setText(settings.getDouble("target_lufs").toString())
         }
-        val dialog = AlertDialog.Builder(this)
+        val dialog = showAuthDialog(AlertDialog.Builder(this)
             .setTitle("Volume normalization")
             .setMessage("Sets a shared loudness target on this server. Loud tracks are turned down during playback.")
-            .setView(form).setPositiveButton("Save", null).setNegativeButton("Cancel", null).show()
+            .setView(form).setPositiveButton("Save", null).setNegativeButton("Cancel", null))
         val save = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
         save.setOnClickListener {
             val value = target.text.toString().toDoubleOrNull()
@@ -1339,6 +1752,41 @@ class MainActivity : Activity() {
             }
         }
     }
+    private fun editParentPin() = launchWork {
+        val configured = api.obj("auth/parent-pin/status").optBoolean("has_pin")
+        val form = box()
+        val pin = parentPinField("New PIN", form)
+        val confirm = parentPinField("Confirm PIN", form)
+        val dialog = showAuthDialog(AlertDialog.Builder(this)
+            .setTitle(if (configured) "Change Parent PIN" else "Set Parent PIN")
+            .setMessage("Use 4–12 digits. The PIN protects switching accounts from a supervised profile.")
+            .setView(form).setPositiveButton("Save", null).setNegativeButton("Cancel", null))
+        val save = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+        save.setOnClickListener {
+            val value = pin.text.toString()
+            when {
+                value.length !in 4..12 || value.any { it !in '0'..'9' } -> pin.error = "Enter 4–12 digits"
+                value != confirm.text.toString() -> confirm.error = "PINs do not match"
+                else -> {
+                    save.isEnabled = false
+                    launchWork {
+                        try {
+                            api.call("auth/parent-pin", "PUT", JSONObject().put("pin", value))
+                            dialog.dismiss()
+                            Toast.makeText(this@MainActivity, "Parent PIN saved", Toast.LENGTH_SHORT).show()
+                        } finally {
+                            save.isEnabled = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    private fun parentPinField(hint: String, target: LinearLayout) = input(hint, secret = true, target = target).apply {
+        inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+        importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+        isSaveEnabled = false
+    }
     private fun libraryPlaybackSettings() {
         screenJob?.cancel(); backAction = { home() }; frame("Library & playback", detail = true)
         label("Playback")
@@ -1353,7 +1801,7 @@ class MainActivity : Activity() {
         val username = input("Jellyfin username")
         val password = input("Jellyfin password", secret = true)
         val status = text("Checking connection…", color = secondary); content.addView(status)
-        screenJob = scope.launch { try {
+        screenJob = accountScope.launch { try {
             val r = api.obj("jellyfin/status")
             status.text = if (r.optBoolean("linked")) "${r.getJSONObject("connection").optString("display_name")} · ${r.optInt("track_count")} tracks\nLast sync: ${r.getJSONObject("connection").optString("synced_at", "Never")}" else "No Jellyfin account linked"
             if (r.optBoolean("linked")) server.setText(r.getJSONObject("connection").optString("server_url")) else server.setText(r.optString("default_server_url", "").takeUnless { it == "null" } ?: "")
@@ -1370,7 +1818,10 @@ class MainActivity : Activity() {
             if (status.isAttachedToWindow) libraryPlaybackSettings()
         } }.setNegativeButton("Cancel", null).show() }
     }
-    private fun permission(name: String) = user.optBoolean("is_root_admin") || user.optJSONArray("permissions")?.let { a -> (0 until a.length()).any { a.optString(it) == name } } == true
+    private fun permission(name: String) = hasPermission(user, name)
+    private fun hasPermission(account: JSONObject, name: String) =
+        account.optBoolean("is_root_admin") && name != "subject_to_parental_controls" ||
+            account.optJSONArray("permissions")?.let { a -> (0 until a.length()).any { a.optString(it) == name } } == true
     private fun family() {
         backAction = { home() }; content.removeAllViews(); titleView.text = "Family"; content.addView(iconButton("‹", "Back") { home() }, LinearLayout.LayoutParams(dp(48), dp(48)))
         action("Create member") { memberForm() }
@@ -1410,14 +1861,9 @@ class MainActivity : Activity() {
             Toast.makeText(this@MainActivity, "Household created", Toast.LENGTH_LONG).show()
         } }.setNegativeButton("Cancel", null).show()
     }
-    private fun logout() {
-        playGeneration++; playerSheet?.dismiss(); letterLibraryStates.clear()
-        controller?.stop(); controller?.clearMediaItems(); controller?.release(); controller = null
-        controllerFuture?.let { MediaController.releaseFuture(it) }; controllerFuture = null
-        stopService(android.content.Intent(this, PlaybackService::class.java))
-        session.clear(); loginScreen()
-    }
     override fun onDestroy() {
+        if (isFinishing) completeAccountRequest()
+        authDialog?.dismiss()
         playerSheet?.dismiss()
         screenJob?.cancel(); tick.removeCallbacksAndMessages(null); scope.cancel()
         controllerFuture?.let { MediaController.releaseFuture(it) }; controller = null

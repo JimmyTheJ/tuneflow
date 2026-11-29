@@ -30,10 +30,12 @@ class DiscoveryUiIntegrationTest {
         val context = instrumentation.targetContext
         val ui = instrumentation.uiAutomation
         ui.executeShellCommand("pm grant com.tuneflow.app android.permission.POST_NOTIFICATIONS").use { android.os.ParcelFileDescriptor.AutoCloseInputStream(it).readBytes() }
-        val session = Session(context).apply { server = "http://127.0.0.1:18010"; household = "system" }
-        val signed = Api(session).obj("auth/login", "POST", JSONObject().put("household_slug", "system").put("username", "fixture").put("password", "fixture-password"), false)
-        session.token = signed.getString("access_token"); session.userId = "1"
-        SearchHistory(context, "${session.server}|${session.userId}").apply { rememberResults = true; clearResults(); clearHistory() }
+        val session = Session(context)
+        val server = "http://127.0.0.1:18010"
+        val signed = Api(server).obj("auth/login", "POST", JSONObject().put("household_slug", "system").put("username", "fixture").put("password", "fixture-password"), false)
+        val account = session.save(server, signed)
+        session.activate(account)
+        SearchHistory(context, "$server|${account.userId}").apply { rememberResults = true; clearResults(); clearHistory() }
         context.startActivity(Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
         fun find(predicate: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo? {
             fun visit(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {

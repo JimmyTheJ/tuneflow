@@ -271,9 +271,18 @@ cd apps/android
 ```
 
 The application ID is `com.tuneflow.app`. Updating an existing installation requires
-an APK signed by the same key. The native client stores its own encrypted session;
-an Expo login is not imported. Debug APKs contain everything needed to launch and
-do not depend on Metro, Node, or an embedded browser.
+an APK signed by the same key. Tuneflow registers each signed-in profile as an
+Android account and encrypts its tokens with Android Keystore. The profile icon
+opens the account picker, where you can add accounts or switch between saved
+profiles. Parents can set the household PIN under **Settings → Parent PIN**.
+Android Autofill can save and fill sign-in credentials through your password
+manager.
+
+Automatic renewal requires a server with the device-session endpoints. Existing
+native sign-ins are imported while their token is valid. Sign in again to enable
+renewal once the server is updated. Renewable sessions expire after 90 days
+without renewal. Expo sign-ins require signing in to the native app. Debug APKs
+launch without Metro, Node, or an embedded browser.
 
 `scripts/build-android.sh` builds, checks, and copies a descriptively named APK to
 `/mnt/d/Users/jamus/Nextcloud/APKs`, verifying its SHA-256 checksum. The original

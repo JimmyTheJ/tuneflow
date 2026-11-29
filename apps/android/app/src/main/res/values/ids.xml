@@ -1,0 +1,4 @@
+<resources>
+    <item type="id" name="auth_username" />
+    <item type="id" name="auth_password" />
+</resources>

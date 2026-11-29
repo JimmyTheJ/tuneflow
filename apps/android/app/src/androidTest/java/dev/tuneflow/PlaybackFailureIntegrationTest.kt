@@ -31,16 +31,13 @@ class PlaybackFailureIntegrationTest {
     @Test fun skipsEligibleFailuresAndFlagsOnlyTheFailedPlaylistRecording() = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
+        val session = Session(context)
         val server = "http://127.0.0.1:18010"
-        val session = Session(context).apply {
-            this.server = server
-            household = "system"
-        }
-        val api = Api(session)
-        val credentials = api.obj("auth/login", "POST", JSONObject()
+        val credentials = Api(server).obj("auth/login", "POST", JSONObject()
             .put("household_slug", "system").put("username", "fixture").put("password", "fixture-password"), false)
-        session.userId = credentials.getJSONObject("user").getLong("id").toString()
-        session.token = credentials.getString("access_token")
+        val account = session.save(server, credentials)
+        session.activate(account)
+        val api = Api(session, account)
         val playlistId = api.obj("playlists", "POST", JSONObject().put("name", "Playback failure fixture")).getLong("id")
         val playlistPath = "playlists/$playlistId"
         val healthy = "jf_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"

@@ -18,10 +18,12 @@ class LetterLibraryIntegrationTest {
         val context = instrumentation.targetContext
         val ui = instrumentation.uiAutomation
         ui.executeShellCommand("pm grant com.tuneflow.app android.permission.POST_NOTIFICATIONS").use { android.os.ParcelFileDescriptor.AutoCloseInputStream(it).readBytes() }
-        val session = Session(context).apply { server = "http://127.0.0.1:18010"; household = "system" }
-        val api = Api(session)
-        val signed = api.obj("auth/login", "POST", JSONObject().put("household_slug", "system").put("username", "fixture").put("password", "fixture-password"), false)
-        session.token = signed.getString("access_token"); session.userId = "1"
+        val session = Session(context)
+        val server = "http://127.0.0.1:18010"
+        val signed = Api(server).obj("auth/login", "POST", JSONObject().put("household_slug", "system").put("username", "fixture").put("password", "fixture-password"), false)
+        val account = session.save(server, signed)
+        session.activate(account)
+        val api = Api(session, account)
         context.getSharedPreferences("library_views", 0).edit().putString("artists", "List").putString("albums", "List").apply()
         fun requests(): List<String> = runBlocking {
             val values = api.obj("fixture/library-requests").getJSONArray("requests")

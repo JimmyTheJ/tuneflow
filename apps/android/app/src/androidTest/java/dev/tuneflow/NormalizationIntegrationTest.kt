@@ -25,12 +25,12 @@ class NormalizationIntegrationTest {
         val context = instrumentation.targetContext
         val server = InstrumentationRegistry.getArguments().getString("normalization_fixture")
             ?: "http://127.0.0.1:18010"
-        val session = Session(context).apply { this.server = server; household = "system" }
-        val api = Api(session)
-        val signed = api.obj("auth/login", "POST", JSONObject()
+        val session = Session(context)
+        val signed = Api(server).obj("auth/login", "POST", JSONObject()
             .put("household_slug", "system").put("username", "fixture").put("password", "fixture-password"), false)
-        session.token = signed.getString("access_token")
-        session.userId = signed.getJSONObject("user").getLong("id").toString()
+        val account = session.save(server, signed)
+        session.activate(account)
+        val api = Api(session, account)
         val settingsPath = "admin/normalization"
         val previousSettings = api.obj(settingsPath)
         val library = api.array("library/tracks?artist=Tuneflow%20tests")

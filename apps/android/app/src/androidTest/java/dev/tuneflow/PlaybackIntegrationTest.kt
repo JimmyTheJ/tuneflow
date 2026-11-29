@@ -23,10 +23,12 @@ class PlaybackIntegrationTest {
     @Test fun playsSeeksAdvancesAndContinuesInBackground() = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
-        val session = Session(context).apply { server = "http://127.0.0.1:18010"; household = "system" }
-        val api = Api(session)
-        val signed = api.obj("auth/login", "POST", JSONObject().put("household_slug", "system").put("username", "fixture").put("password", "fixture-password"), false)
-        session.token = signed.getString("access_token"); session.userId = "1"
+        val session = Session(context)
+        val server = "http://127.0.0.1:18010"
+        val signed = Api(server).obj("auth/login", "POST", JSONObject().put("household_slug", "system").put("username", "fixture").put("password", "fixture-password"), false)
+        val account = session.save(server, signed)
+        session.activate(account)
+        val api = Api(session, account)
         val library = api.array("library/tracks?artist=Tuneflow%20tests")
         assertEquals(2, library.length())
         assertTrue(library.getJSONObject(0).getString("video_id").startsWith("jf_"))
@@ -37,8 +39,8 @@ class PlaybackIntegrationTest {
         val items = (0 until library.length()).map { index ->
             val track = library.getJSONObject(index)
             MediaItem.Builder().setMediaId(track.getString("video_id"))
-                .setUri("${session.server}/api/music/audio/${track.getString("video_id")}")
-                .setCustomCacheKey("${session.server}|${session.userId}|${track.getString("video_id")}")
+                .setUri("$server/api/music/audio/${track.getString("video_id")}")
+                .setCustomCacheKey("$server|${account.userId}|${track.getString("video_id")}")
                 .setMediaMetadata(MediaMetadata.Builder().setTitle(track.getString("title")).setArtist("Tuneflow tests").build()).build()
         }
         instrumentation.runOnMainSync { player.setMediaItems(items); player.prepare(); player.play() }

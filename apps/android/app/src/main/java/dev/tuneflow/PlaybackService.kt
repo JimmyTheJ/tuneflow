@@ -15,6 +15,7 @@ import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.HttpDataSource
+import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.datasource.cache.*
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -24,6 +25,7 @@ import androidx.media3.session.MediaSessionService
 import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.File
 import java.io.IOException
 import android.os.Handler
@@ -158,6 +160,8 @@ class PlaybackService : MediaSessionService() {
     private lateinit var cache: SimpleCache
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var credentials: Session
+    private var playbackAccount: DeviceAccount? = null
+    private lateinit var stopObservingAccount: () -> Unit
     private lateinit var api: Api
     private var listenedMs = 0L
     private var lastTick = 0L
@@ -221,13 +225,29 @@ class PlaybackService : MediaSessionService() {
     }
     override fun onCreate() {
         super.onCreate()
-        credentials = Session(this); api = Api(credentials, credentials.token, credentials.server)
-        val identity = java.security.MessageDigest.getInstance("SHA-256").digest("${credentials.server}|${credentials.userId}".toByteArray()).joinToString("") { "%02x".format(it) }
+        credentials = Session(this)
+        stopObservingAccount = credentials.observeSelection {
+            if (playbackAccount?.androidAccount != credentials.active?.androidAccount) releasePlayback()
+        }
+    }
+
+    private fun createPlayback(account: DeviceAccount) {
+        playbackAccount = account
+        val accountApi = Api(credentials, account)
+        api = accountApi
+        val identity = java.security.MessageDigest.getInstance("SHA-256").digest("${account.server}|${account.userId}".toByteArray()).joinToString("") { "%02x".format(it) }
         cache = SimpleCache(File(filesDir, "audio-cache/$identity"), LeastRecentlyUsedCacheEvictor(512L * 1024 * 1024), StandaloneDatabaseProvider(this))
         val http = DefaultHttpDataSource.Factory().setConnectTimeoutMs(8000).setReadTimeoutMs(30000)
-            .setDefaultRequestProperties(mapOf("Authorization" to "Bearer ${credentials.token}"))
+        val origin = checkNotNull(account.server.toHttpUrlOrNull())
+        val authenticatedSource = ResolvingDataSource.Factory(http) { request ->
+            val url = request.uri.toString().toHttpUrlOrNull()
+            if (url != null && url.scheme == origin.scheme && url.host == origin.host && url.port == origin.port) {
+                val token = runBlocking { accountApi.bearer() }
+                request.withAdditionalHeaders(mapOf("Authorization" to "Bearer $token"))
+            } else request
+        }
         val source = CacheDataSource.Factory().setCache(cache)
-            .setUpstreamDataSourceFactory(DefaultDataSource.Factory(this, http))
+            .setUpstreamDataSourceFactory(DefaultDataSource.Factory(this, authenticatedSource))
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
         sources = DefaultMediaSourceFactory(source)
         player = ExoPlayer.Builder(this)
@@ -335,16 +355,50 @@ class PlaybackService : MediaSessionService() {
         val b = JSONObject().put("video_id", item.mediaId).put("title", item.mediaMetadata.title ?: "Unknown track")
             .put("artist", item.mediaMetadata.artist ?: "").put("listened_sec", listenedMs / 1000)
             .put("session_id", playSession).put("duration_sec", activeDuration.takeIf { it > 0 } ?: JSONObject.NULL)
-        scope.launch { withContext(NonCancellable) { withTimeoutOrNull(5000) { runCatching { api.call("history", "POST", b) } } } }
+        val recordingApi = api
+        scope.launch { withContext(NonCancellable) { withTimeoutOrNull(5000) { runCatching { recordingApi.call("history", "POST", b) } } } }
     }
-    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
-    override fun onTaskRemoved(rootIntent: Intent?) { if (!player.playWhenReady || player.mediaItemCount == 0) stopSelf() }
-    override fun onDestroy() {
-        handler.removeCallbacksAndMessages(null)
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? {
+        if (controllerInfo.packageName != packageName && !controllerInfo.isTrusted) return null
+        val active = credentials.active ?: return null
+        if (playbackAccount?.androidAccount != active.androidAccount) {
+            releasePlayback()
+            createPlayback(active)
+        }
+        return session
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (session == null || !player.playWhenReady || player.mediaItemCount == 0) stopSelf()
+    }
+
+    private fun releasePlayback() {
+        val previous = session ?: return
         recordProgress()
         cancelSelection()
         normalizationJob?.cancel()
-        session?.release(); player.release(); cache.release()
+        normalizationIds = emptyList()
+        preparedVolumes = emptyMap()
+        trackStarted = false
+        removeSession(previous)
+        previous.release()
+        player.release()
+        cache.release()
+        handler.removeCallbacksAndMessages(null)
+        session = null
+        playbackAccount = null
+        activeItem = null
+        listenedMs = 0
+        recordedMs = 0
+        lastTick = 0
+        activeDuration = 0
+        lastNowPlayingMs = 0
+        preparedNext = emptyList()
+    }
+
+    override fun onDestroy() {
+        stopObservingAccount()
+        releasePlayback()
         scope.cancel()
         super.onDestroy()
     }
