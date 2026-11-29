@@ -3,7 +3,7 @@ use axum::{
     Json, Router,
     body::Body,
     extract::Path,
-    http::Request,
+    http::{Request, StatusCode},
     response::IntoResponse,
     routing::{get, post},
 };
@@ -125,13 +125,30 @@ async fn main() -> anyhow::Result<()> {
             move |request: Request<Body>, next: axum::middleware::Next| {
                 let requests = requests.clone();
                 async move {
+                    let path = request.uri().path();
+                    let failure = match path {
+                        "/api/music/audio/fail404test" => Some(StatusCode::NOT_FOUND),
+                        "/api/music/audio/fail410test" => Some(StatusCode::GONE),
+                        "/api/music/audio/fail502test" => Some(StatusCode::BAD_GATEWAY),
+                        "/api/music/audio/fail503test" => Some(StatusCode::SERVICE_UNAVAILABLE),
+                        "/api/music/audio/fail504test" => Some(StatusCode::GATEWAY_TIMEOUT),
+                        _ => None,
+                    };
+                    if let Some(status) = failure {
+                        return (
+                            status,
+                            Json(json!({"detail":"Fixture recording unavailable"})),
+                        )
+                            .into_response();
+                    }
                     if matches!(
-                        request.uri().path(),
+                        path,
                         "/api/library/artists"
                             | "/api/library/albums"
                             | "/api/library/tracks"
                             | "/api/history/now-playing"
-                    ) {
+                    ) || path.ends_with("/incorrect-match")
+                    {
                         requests.lock().unwrap().push(request.uri().to_string());
                     }
                     next.run(request).await

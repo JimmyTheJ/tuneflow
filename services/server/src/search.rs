@@ -136,6 +136,57 @@ pub fn rank(mut results: Vec<Value>, query: &str, options: &Value) -> Vec<Value>
     });
     results
 }
+
+pub fn rank_playlist_matches(candidates: &mut [Value], track: &Value) {
+    let title = words(text(track, "title")).join(" ");
+    let artists = text(track, "artist")
+        .split(',')
+        .map(|artist| words(artist).join(" "))
+        .filter(|artist| !artist.is_empty())
+        .collect::<Vec<_>>();
+    let expected_duration = track["duration_sec"]
+        .as_i64()
+        .filter(|&seconds| seconds > 0);
+    candidates.sort_by_cached_key(|candidate| {
+        let name = words(text(candidate, "title")).join(" ");
+        let artist = words(text(candidate, "artist")).join(" ");
+        let upload = words(text(candidate, "source_title")).join(" ");
+        let padded_title = format!(" {title} ");
+        let context = format!(" {artist} {name} {upload} ");
+        let mut score = if title.is_empty() {
+            0
+        } else if name == title {
+            60
+        } else if format!(" {name} {upload} ").contains(&padded_title) {
+            45
+        } else {
+            0
+        };
+        if artists.contains(&artist) {
+            score += 35;
+        } else if artists
+            .iter()
+            .any(|artist| context.contains(&format!(" {artist} ")))
+        {
+            score += 25;
+        }
+        if let (Some(expected), Some(actual)) =
+            (expected_duration, candidate["duration_sec"].as_i64())
+            && actual > 0
+        {
+            score += match expected.abs_diff(actual) {
+                0..=5 => 12,
+                6..=15 => 5,
+                16..=30 => 0,
+                _ => -12,
+            };
+        }
+        if candidate["source"] == "youtube" && crate::spotify::confident_youtube(track, candidate) {
+            score += 10;
+        }
+        std::cmp::Reverse((score, candidate["source"] == "jellyfin"))
+    });
+}
 #[cfg(test)]
 mod tests {
     use super::*;

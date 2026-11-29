@@ -92,10 +92,19 @@ then tap **Save**. In Now Playing on Android and web, use **Add to playlist** to
 save the current track to a playlist you manage.
 
 Partially matched Spotify imports keep their unmatched songs in the track list.
-On Android, open a song's options and choose **Choose playable match**; on web,
-use the link icon next to a song. Search Jellyfin or YouTube and select a recording.
-The imported song name, position, and Spotify identity are preserved. You can also
-correct an existing match the same way.
+On Android, open the song's options and choose **Choose playable match**. To fix
+a playing playlist entry, open the **Now playing track options** menu, choose
+**Flag incorrect recording**, then **Find alternatives**. TuneFlow searches Jellyfin
+and YouTube, shows the strongest matches first, and skips recordings previously
+flagged for that entry. You can edit the search and choose which recording to save.
+This also works for manually created playlists. When available, the original Spotify
+title, artist, and duration guide the search. A replacement keeps its playlist
+position and Spotify identity. On the web, use the link icon next to a song to
+choose a playable match.
+
+If Android playback fails with HTTP 502, 404, or 410 and another track is queued,
+playback moves to the next track. The failed recording is flagged on playlists
+you can edit.
 
 Android's compact progress bar is read-only by default. Open Now Playing to seek,
 or enable **Allow seeking in compact player** under **Settings → Library & playback**.

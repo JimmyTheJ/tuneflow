@@ -105,6 +105,12 @@ CREATE TABLE IF NOT EXISTS playlist_tracks (
   added_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS playlist_track_rejections (
+  playlist_track_id INTEGER NOT NULL REFERENCES playlist_tracks(id) ON DELETE CASCADE,
+  video_id TEXT NOT NULL,
+  PRIMARY KEY (playlist_track_id,video_id)
+);
+
 CREATE TABLE IF NOT EXISTS import_jobs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,

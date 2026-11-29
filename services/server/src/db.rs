@@ -86,6 +86,7 @@ pub fn value(row: &SqliteRow) -> Value {
                 | "scrobbling_enabled"
                 | "is_default"
                 | "explicit"
+                | "incorrect_match"
         ) && !v.is_null()
         {
             v = json!(v.as_i64().unwrap_or(0) != 0);

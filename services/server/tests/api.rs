@@ -532,6 +532,133 @@ async fn family_playlist_management_and_track_attribution() {
 }
 
 #[tokio::test]
+async fn playlist_recording_reviews_keep_original_metadata_and_exclude_rejected_sources() {
+    let (_d, s, app) = test_app().await;
+    let token = setup(&app).await;
+    let (_, playlist) = request(
+        &app,
+        "POST",
+        "/api/playlists",
+        &token,
+        json!({"name":"Mix"}),
+    )
+    .await;
+    let pid = playlist["id"].as_i64().unwrap();
+    let first = "jf_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let mut ids = Vec::new();
+    for item in ['a', 'b', 'c'] {
+        let tid = db::exec(
+            &s.db,
+            "INSERT INTO playlist_tracks(playlist_id,video_id,title,artist,source_title,source_artist,source_duration_ms,source_spotify_id,duration_sec,position,added_by_user_id)
+             VALUES(?,?,'Old title','Old artist','Canonical Song','Original Artist',180000,'abcdefghijkl0123456789',241,?,1)",
+            vec![json!(pid), json!(first), json!(ids.len())],
+        )
+        .await
+        .unwrap();
+        ids.push(tid);
+        db::exec(
+            &s.db,
+            "INSERT INTO library_tracks(user_id,item_id,title,artist,duration_sec,generation) VALUES(1,?,'Canonical Song','Original Artist',?,'test')",
+            vec![json!(item.to_string().repeat(32)), json!(if item == 'b' { 241 } else { 180 })],
+        )
+        .await
+        .unwrap();
+    }
+    s.searches.insert("youtube:original artist canonical song:25".into(), json!({"entries":[
+        {"id":"wrongview01","title":"Original Artist – Canonical Song (Official Audio)","artist":"Original Artist","duration":180},
+        {"id":"othertrack1","title":"Another artist – Different song","duration":241}
+    ]})).await;
+    let playlist_path = format!("/api/playlists/{pid}");
+    let path = format!("{playlist_path}/tracks/{}", ids[0]);
+    let flag_path = format!("{path}/incorrect-match");
+    let scan_path = format!("{path}/alternatives");
+    let foreign = household(&app, &token, "outside-review").await;
+    let flag = json!({"expected_video_id":first});
+    assert_eq!(
+        request(&app, "POST", &flag_path, &foreign, flag.clone())
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        request(&app, "GET", &scan_path, &foreign, json!({}))
+            .await
+            .0,
+        403
+    );
+    for _ in 0..2 {
+        let (status, flagged) = request(&app, "POST", &flag_path, &token, flag.clone()).await;
+        assert_eq!(status, 200);
+        assert_eq!(flagged["incorrect_match"], true);
+        assert_eq!(flagged["video_id"], first);
+    }
+    let (_, detail) = request(&app, "GET", &playlist_path, &token, json!({})).await;
+    assert_eq!(detail["match_summary"]["flagged"], 1);
+    assert_eq!(detail["tracks"][1]["incorrect_match"], false);
+    let (status, scan) = request(&app, "GET", &scan_path, &token, json!({})).await;
+    assert_eq!(status, 200);
+    assert!(scan["youtube_error"].is_null());
+    let options = scan["tracks"].as_array().unwrap();
+    assert_eq!(
+        options[0]["video_id"],
+        "jf_cccccccccccccccccccccccccccccccc"
+    );
+    assert!(options.iter().all(|option| option["video_id"] != first));
+    let mut replacement = options
+        .iter()
+        .find(|option| option["video_id"] == "wrongview01")
+        .unwrap()
+        .clone();
+    replacement["expected_video_id"] = json!(first);
+    let (status, saved) = request(&app, "PATCH", &path, &token, replacement.clone()).await;
+    assert_eq!(status, 200);
+    assert_eq!(saved["video_id"], "wrongview01");
+    assert_eq!(saved["incorrect_match"], false);
+    assert_eq!(saved["source_title"], "Canonical Song");
+    assert_eq!(saved["source_artist"], "Original Artist");
+    assert_eq!(saved["source_duration_ms"], 180000);
+    assert_eq!(saved["source_spotify_id"], "abcdefghijkl0123456789");
+    assert_eq!(saved["position"], 0);
+    assert_eq!(saved["added_by_user_id"], 1);
+    assert_eq!(
+        request(&app, "PATCH", &path, &token, replacement).await.0,
+        409
+    );
+    assert_eq!(request(&app, "POST", &flag_path, &token, flag).await.0, 409);
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            &flag_path,
+            &token,
+            json!({"expected_video_id":"wrongview01"})
+        )
+        .await
+        .0,
+        200
+    );
+    let (_, next) = request(&app, "GET", &scan_path, &token, json!({})).await;
+    let options = next["tracks"].as_array().unwrap();
+    assert!(
+        options
+            .iter()
+            .all(|option| option["video_id"] != first && option["video_id"] != "wrongview01")
+    );
+    assert_eq!(
+        request(
+            &app,
+            "PATCH",
+            &path,
+            &token,
+            json!({"video_id":first,"title":"Rejected","expected_video_id":"wrongview01"})
+        )
+        .await
+        .0,
+        400
+    );
+}
+
+#[tokio::test]
 async fn spotify_import_matching_is_scoped_and_progress_and_manual_corrections_are_preserved() {
     let (_d, s, app) = test_app().await;
     let token = setup(&app).await;

@@ -3,7 +3,7 @@ use crate::{
     db::{self, id, required, text},
     defaults,
     error::{ApiError, Result},
-    number,
+    number, playlist_matches,
 };
 use axum::http::Method;
 use serde_json::{Value, json};
@@ -66,7 +66,10 @@ async fn playlist_read(s: &Shared, u: &Value, mut p: Value, detail: bool) -> Res
     let pid = id(&p);
     let ts = db::all(
         &s.db,
-        "SELECT t.*,u.display_name AS added_by_display_name FROM playlist_tracks t LEFT JOIN users u ON u.id=t.added_by_user_id WHERE t.playlist_id=? ORDER BY t.position,t.id",
+        &format!(
+            "{} WHERE t.playlist_id=? ORDER BY t.position,t.id",
+            playlist_matches::TRACK_ROWS
+        ),
         vec![json!(pid)],
     )
     .await?;
@@ -74,7 +77,12 @@ async fn playlist_read(s: &Shared, u: &Value, mut p: Value, detail: bool) -> Res
     p["is_owner"] = json!(p["user_id"] == u["id"]);
     p["can_manage"] = json!(can_manage(u, &p));
     p["track_count"] = json!(ts.len());
-    p["match_summary"] = json!({"matched":ts.iter().filter(|t|t["match_status"]=="matched").count(),"unmatched":ts.iter().filter(|t|t["match_status"]=="unmatched").count(),"pending":ts.iter().filter(|t|t["match_status"]=="pending").count()});
+    p["match_summary"] = json!({
+        "matched":ts.iter().filter(|t|t["match_status"]=="matched").count(),
+        "unmatched":ts.iter().filter(|t|t["match_status"]=="unmatched").count(),
+        "pending":ts.iter().filter(|t|t["match_status"]=="pending").count(),
+        "flagged":ts.iter().filter(|t|t["incorrect_match"]==true).count()
+    });
     if detail {
         p["tracks"] = json!(ts);
     }
@@ -171,7 +179,8 @@ pub async fn personal(
  ("GET",["playlists","deleted"])=>{let rows=db::all(&s.db,"SELECT p.*,u.display_name AS owner_display_name,u.username AS owner_username,p.user_id AS owner_id FROM playlists p JOIN users u ON u.id=p.user_id WHERE p.deleted_at IS NOT NULL AND (p.user_id=? OR ?=1) ORDER BY p.deleted_at DESC",vec![uid,u["is_root_admin"].clone()]).await?;let mut out=vec![];for p in rows{out.push(playlist_read(s,u,p,false).await?);}Ok(json!(out))},
  (_, ["playlists",pid,rest @ ..])=>{
  let pid=pid.parse::<i64>().map_err(|_|ApiError::missing())?;
- let write=m!=Method::GET&&rest!=["copy"];let deleted=rest==["restore"];let p=playlist(s,u,pid,write,deleted).await?;
+ let write=(m!=Method::GET&&rest!=["copy"]) || matches!(rest, ["tracks", _, "alternatives"]);
+ let deleted=rest==["restore"];let p=playlist(s,u,pid,write,deleted).await?;
  match (m.as_str(),rest){
  ("GET",[])=>playlist_read(s,u,p,true).await,
  ("PATCH",[])=>{if b.get("name").is_some(){required(&b,"name",200)?;}
@@ -183,13 +192,16 @@ pub async fn personal(
  patch(s,"playlists","id",json!(pid),&b,&["name","description","visibility"]).await?;playlist_read(s,u,playlist(s,u,pid,false,false).await?,false).await},
  ("DELETE",[])=>{db::exec(&s.db,"UPDATE playlists SET deleted_at=CURRENT_TIMESTAMP,deleted_by_user_id=? WHERE id=?",vec![uid,json!(pid)]).await?;Ok(Value::Null)},
  ("POST",["restore"])=>{db::exec(&s.db,"UPDATE playlists SET deleted_at=NULL,deleted_by_user_id=NULL WHERE id=?",vec![json!(pid)]).await?;playlist_read(s,u,playlist(s,u,pid,false,false).await?,false).await},
- ("POST",["copy"])=>{let copy=db::exec(&s.db,"INSERT INTO playlists(user_id,name,description,visibility,source_type) VALUES(?,?,?,'private','manual')",vec![uid,json!(format!("{} (copy)",text(&p,"name"))),p["description"].clone()]).await?;db::exec(&s.db,"INSERT INTO playlist_tracks(playlist_id,video_id,title,artist,thumbnail_url,duration_sec,position,match_status,added_by_user_id) SELECT ?,video_id,title,artist,thumbnail_url,duration_sec,position,match_status,? FROM playlist_tracks WHERE playlist_id=?",vec![json!(copy),json!(id(u)),json!(pid)]).await?;playlist_read(s,u,playlist(s,u,copy,false,false).await?,false).await},
+ ("POST",["copy"])=>{let copy=db::exec(&s.db,"INSERT INTO playlists(user_id,name,description,visibility,source_type) VALUES(?,?,?,'private','manual')",vec![uid,json!(format!("{} (copy)",text(&p,"name"))),p["description"].clone()]).await?;db::exec(&s.db,"INSERT INTO playlist_tracks(playlist_id,video_id,title,artist,thumbnail_url,duration_sec,position,match_status,added_by_user_id,source_title,source_artist,source_duration_ms,source_spotify_id) SELECT ?,video_id,title,artist,thumbnail_url,duration_sec,position,match_status,?,source_title,source_artist,source_duration_ms,source_spotify_id FROM playlist_tracks WHERE playlist_id=?",vec![json!(copy),json!(id(u)),json!(pid)]).await?;playlist_read(s,u,playlist(s,u,copy,false,false).await?,false).await},
  ("POST",["tracks"])=>add_track(s,u,pid,&b).await,
+ ("GET",["tracks",tid])=>playlist_matches::read(s,pid,tid.parse().map_err(|_|ApiError::missing())?).await,
+ ("POST",["tracks",tid,"incorrect-match"])=>playlist_matches::flag(s,pid,tid.parse().map_err(|_|ApiError::missing())?,&b).await,
+ ("GET",["tracks",tid,"alternatives"])=>{
+ let track=playlist_matches::read(s,pid,tid.parse().map_err(|_|ApiError::missing())?).await?;
+ playlist_matches::alternatives(s,u,track,q).await},
  ("PATCH",["tracks",tid])=>{
- track_body(&b)?;let tid=tid.parse::<i64>().map_err(|_|ApiError::missing())?;
- db::one(&s.db,"SELECT id FROM playlist_tracks WHERE playlist_id=? AND id=?",vec![json!(pid),json!(tid)]).await?;
- db::exec(&s.db,"UPDATE playlist_tracks SET video_id=?,thumbnail_url=?,duration_sec=?,match_status='matched',match_score=100 WHERE playlist_id=? AND id=?",vec![b["video_id"].clone(),b["thumbnail_url"].clone(),b["duration_sec"].clone(),json!(pid),json!(tid)]).await?;
- db::one(&s.db,"SELECT * FROM playlist_tracks WHERE playlist_id=? AND id=?",vec![json!(pid),json!(tid)]).await},
+ track_body(&b)?;
+ playlist_matches::replace(s,u,pid,tid.parse().map_err(|_|ApiError::missing())?,&b).await},
  ("DELETE",["tracks",tid])=>{db::exec(&s.db,"DELETE FROM playlist_tracks WHERE playlist_id=? AND id=?",vec![json!(pid),json!(tid.parse::<i64>().map_err(|_|ApiError::missing())?)]).await?;Ok(Value::Null)},
  ("POST",["tracks","reorder"])=>reorder_tracks(s,pid,b).await,
  _=>Err(ApiError::missing())}

@@ -21,10 +21,11 @@ import android.window.OnBackInvokedDispatcher
 import android.widget.*
 import androidx.media3.common.*
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.HttpDataSource
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionResult
+import com.google.common.util.concurrent.Futures
 import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
@@ -76,6 +77,8 @@ class MainActivity : Activity() {
     private val artistSongOffsets = mutableMapOf<String, Int>()
     private val artistSummaries = mutableMapOf<String, Pair<Int, Int>>()
     private val tick = Handler(Looper.getMainLooper())
+    private var resumed = false
+
     private val background = Color.rgb(12, 14, 18)
     private val surface = Color.rgb(29, 32, 38)
     private val mint = Color.rgb(80, 216, 143)
@@ -105,6 +108,16 @@ class MainActivity : Activity() {
         if (session.token.isEmpty()) loginScreen() else restore()
         tick.post(pulse)
     }
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+    }
+
+    override fun onPause() {
+        resumed = false
+        super.onPause()
+    }
+
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent); setIntent(intent); readSharedPlaylist(intent)
         if (navigationEnabled) offerSharedPlaylist()
@@ -225,7 +238,24 @@ class MainActivity : Activity() {
     }
     private fun connectPlayer() {
         if (controllerFuture != null) return
-        val future = MediaController.Builder(this, SessionToken(this, ComponentName(this, PlaybackService::class.java))).buildAsync()
+        val future = MediaController.Builder(this, SessionToken(this, ComponentName(this, PlaybackService::class.java)))
+            .setListener(object : MediaController.Listener {
+                override fun onCustomCommand(player: MediaController, command: SessionCommand, args: Bundle) =
+                    when (command.customAction) {
+                        PlaybackService.RECORDING_SKIPPED -> {
+                            if (player === controller && resumed) {
+                                val title = args.getString("title").orEmpty().ifBlank { "a recording" }
+                                Toast.makeText(this@MainActivity, "Skipped $title", Toast.LENGTH_SHORT).show()
+                            }
+                            Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                        }
+                        PlaybackService.PLAYLIST_RECORDING_FLAGGED -> {
+                            if (player === controller) refreshPlaylist(args.getLong("playlist_id"))
+                            Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                        }
+                        else -> super.onCustomCommand(player, command, args)
+                    }
+            }).buildAsync()
         controllerFuture = future
         future.addListener({
             runCatching { controller = future.get(); updatePlayer() }.onFailure { showError(Exception("Could not connect to playback service", it)) }
@@ -398,7 +428,15 @@ class MainActivity : Activity() {
             p.currentMediaItem?.let { choosePlaylist(trackFromItem(it)) }
         }
         top.addView(sheetAddToPlaylist, LinearLayout.LayoutParams(dp(48), dp(48)))
-        top.addView(imageButton(R.drawable.ic_more, "Track information") { p.currentMediaItem?.let { trackInfo(trackFromItem(it)) } }, LinearLayout.LayoutParams(dp(48), dp(48)))
+        top.addView(imageButton(R.drawable.ic_more, "Now playing track options") {
+            p.currentMediaItem?.let { media ->
+                val track = trackFromItem(media)
+                if (track.canFixMatch) launchWork {
+                    val saved = Track.from(api.obj(track.matchPath)).copy(canManagePlaylist = true)
+                    if (dialog.isShowing) trackMenu(if (saved.id == track.id) track.copy(incorrectMatch = saved.incorrectMatch) else track)
+                } else trackMenu(track)
+            }
+        }, LinearLayout.LayoutParams(dp(48), dp(48)))
         top.addView(imageButton(R.drawable.ic_collapse, "Collapse player") { dialog.dismiss() }, LinearLayout.LayoutParams(dp(48), dp(48)))
         panel.addView(top)
         val player = box(0)
@@ -461,8 +499,7 @@ class MainActivity : Activity() {
         updatePlayer()
     }
     private fun playbackErrorMessage(error: PlaybackException): String {
-        val response = generateSequence<Throwable>(error) { it.cause }
-            .filterIsInstance<HttpDataSource.InvalidResponseCodeException>().firstOrNull()
+        val response = error.httpResponseError()
         if (response != null) {
             val detail = runCatching { JSONObject(String(response.responseBody)).optString("detail") }.getOrDefault("")
             return "Playback failed (HTTP ${response.responseCode})${if (detail.isNotBlank()) " · $detail" else ""}"
@@ -563,7 +600,8 @@ class MainActivity : Activity() {
         loadArtwork(artwork, track.artwork.takeIf { it.isNotBlank() }?.let { if (it.startsWith('/')) session.server + it else it })
         val labels = box(0).apply { setPadding(dp(10), 0, 0, 0) }
         labels.addView(text(title, if (details) 16f else 15f).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END; setPadding(0, 0, 0, 0) })
-        labels.addView(text(if (track.blocked.isEmpty()) subtitle else track.blocked, 12f, secondary).apply { maxLines = if (details) 2 else 1; ellipsize = android.text.TextUtils.TruncateAt.END; setPadding(0, 0, 0, 0) })
+        labels.addView(text(track.blocked.ifEmpty { subtitle }, 12f, secondary).apply { maxLines = if (details) 2 else 1; ellipsize = android.text.TextUtils.TruncateAt.END; setPadding(0, 0, 0, 0) })
+        if (track.incorrectMatch) labels.addView(text("Incorrect recording flagged", 12f, mint))
         row.addView(labels, LinearLayout.LayoutParams(0, -2, 1f)); labels.setOnClickListener { if (track.blocked.isEmpty()) onPlay() }
         row.addView(iconButton("⋮", "Options for ${track.title}") { trackMenu(track) }.apply { setTextColor(secondary); textSize = 22f }, LinearLayout.LayoutParams(dp(38), dp(44)))
         target.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(5) })
@@ -641,7 +679,7 @@ class MainActivity : Activity() {
             details.addView(text(value, 16f).apply { setTextIsSelectable(true) })
         }
         field("Title", track.title)
-        if (track.sourceTitle != track.title) field("Video title", track.sourceTitle)
+        if (track.sourceTitle != track.title) field(if (track.spotifyId.isNotBlank()) "Spotify title" else "Video title", track.sourceTitle)
         field("Artist", track.artist); field("Uploaded by", track.uploader)
         if (track.playlistId > 0) {
             field("Added by", track.addedBy.ifBlank { "Unknown (not recorded)" })
@@ -680,16 +718,23 @@ class MainActivity : Activity() {
             option("Add to your queue") { controller?.let { PlaybackQueue.add(it, item(track)) } }
         }
         option("Info") { trackInfo(track) }
-        if (track.canManagePlaylist && track.playlistId > 0) option("Choose playable match") { findPlaylistMatch(track) }
-        if (track.canManagePlaylist && track.playlistId > 0) option("Remove from playlist") {
+        if (track.canFixMatch) {
+            if (track.hasRecording && !track.incorrectMatch) option("Flag incorrect recording") { flagPlaylistMatch(track) }
+            when {
+                track.incorrectMatch -> option("Find alternatives") { findPlaylistMatch(track) }
+                track.hasRecording -> option("Find another recording") { findPlaylistMatch(track) }
+                else -> option("Choose playable match") { findPlaylistMatch(track) }
+            }
+        }
+        if (track.canFixMatch) option("Remove from playlist") {
             AlertDialog.Builder(this).setTitle("Remove track?").setMessage(track.title)
                 .setPositiveButton("Remove") { _, _ -> launchWork {
-                    api.call("playlists/${track.playlistId}/tracks/${track.playlistTrackId}", "DELETE")
+                    api.call(track.matchPath, "DELETE")
                     refreshPlaylist(track.playlistId)
                 } }.setNegativeButton("Cancel", null).show()
         }
-        if (track.id.isNotBlank() && track.id != "null") option("Like") { launchWork { api.call("likes", "POST", track.json()); Toast.makeText(this@MainActivity, "Liked", Toast.LENGTH_SHORT).show() } }
-        if (track.id.isNotBlank() && track.id != "null") option("Add to playlist") { choosePlaylist(track) }
+        if (track.hasRecording) option("Like") { launchWork { api.call("likes", "POST", track.json()); Toast.makeText(this@MainActivity, "Liked", Toast.LENGTH_SHORT).show() } }
+        if (track.hasRecording) option("Add to playlist") { choosePlaylist(track) }
         option("Cancel") { }
         dialog.setContentView(panel); dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
         dialog.window?.setGravity(Gravity.BOTTOM); dialog.window?.attributes?.windowAnimations = R.style.PlayerSheetAnimation
@@ -849,6 +894,7 @@ class MainActivity : Activity() {
                     loadArtwork(art, track.artwork.takeIf { it.isNotBlank() }?.let { if (it.startsWith('/')) session.server + it else it })
                     tile.addView(text(track.title, 16f))
                     tile.addView(text(listOf(track.artist, track.album).filter { it.isNotBlank() }.joinToString(" · "), 12f, secondary))
+                    if (track.incorrectMatch) tile.addView(text("Incorrect recording flagged", 12f, mint))
                     tile.setOnClickListener { play(listOf(track), 0) }
                     action("▶ Play", tile) { play(listOf(track), 0) }
                     action("Track options", tile) { trackMenu(track) }
@@ -1133,32 +1179,85 @@ class MainActivity : Activity() {
             }
         } catch (e: CancellationException) { throw e } catch (e: Exception) { showError(e) } }
     }
+    private fun flagPlaylistMatch(track: Track) = launchWork {
+        val flagged = Track.from(api.obj("${track.matchPath}/incorrect-match", "POST",
+            JSONObject().put("expected_video_id", track.id))).copy(canManagePlaylist = true)
+        refreshPlaylist(track.playlistId)
+        AlertDialog.Builder(this).setTitle("Recording flagged")
+            .setMessage("Find another recording for “${flagged.title}”?")
+            .setPositiveButton("Find alternatives") { _, _ -> findPlaylistMatch(flagged) }
+            .setNegativeButton("Later", null).show()
+    }
+
     private fun findPlaylistMatch(track: Track) {
-        val form = box(); val query = input("Artist and song", "${track.artist} ${track.title}".trim(), target = form)
+        val defaultQuery = listOf(track.sourceArtist.ifBlank { track.artist }, track.sourceTitle.ifBlank { track.title })
+            .map(String::trim).filter(String::isNotEmpty).joinToString(" ")
+        val form = box()
+        val query = input("Artist and song", defaultQuery, target = form)
         val results = box(0)
         val scroll = ScrollView(this).apply { addView(results) }
-        form.addView(scroll, LinearLayout.LayoutParams(-1, dp(300)))
-        val dialog = AlertDialog.Builder(this).setTitle("Choose a playable match").setView(form).setNegativeButton("Close", null).create()
+        val dialog = AlertDialog.Builder(this).setTitle(if (track.hasRecording) "Find another recording" else "Choose a playable match")
+            .setView(form).setNegativeButton("Close", null).create()
         var search: Job? = null
-        fun load(youtube: Boolean) {
+        fun load() {
             search?.cancel(); results.removeAllViews(); label("Searching…", results)
             search = scope.launch { try {
-                val q = Api.encode(query.text.toString().trim())
-                val tracks = if (youtube) api.obj("music/search?source=youtube&q=$q&limit=10").getJSONArray("groups").objects()
-                    .map { Track.from(it.getJSONObject("primary")) } else api.array("library/tracks?q=$q&limit=20").objects().map(Track::from)
+                val term = query.text.toString().trim()
+                val suffix = if (term.isBlank() || term == defaultQuery) "" else "?q=${Api.encode(term)}"
+                val response = api.obj("${track.matchPath}/alternatives$suffix")
+                val candidates = response.getJSONArray("tracks").objects().map(Track::from)
                 results.removeAllViews()
-                if (tracks.isEmpty()) label("No matches found. Try changing the search.", results)
-                for (candidate in tracks.filter { it.blocked.isBlank() }) action("${candidate.title} · ${candidate.artist}", results) {
-                    AlertDialog.Builder(this@MainActivity).setTitle("Use this recording?").setMessage("${candidate.title}\n${candidate.artist}")
-                        .setPositiveButton("Use recording") { _, _ -> launchWork {
-                            api.call("playlists/${track.playlistId}/tracks/${track.playlistTrackId}", "PATCH", candidate.json())
-                            dialog.dismiss(); refreshPlaylist(track.playlistId)
-                        } }.setNegativeButton("Cancel", null).show()
+                if (!response.isNull("youtube_error")) label("YouTube search unavailable. You can try again.", results)
+                if (candidates.isEmpty()) label("No alternatives found. Try changing the search.", results)
+                for (candidate in candidates) {
+                    val provider = if (candidate.id.startsWith("jf_")) "Jellyfin" else "YouTube"
+                    val title = candidate.sourceTitle.ifBlank { candidate.title }
+                    val detail = listOf(provider, candidate.artist, candidate.album,
+                        candidate.duration.takeIf { it > 0 }?.let { formatTime(it * 1000) }.orEmpty())
+                        .filter(String::isNotBlank).joinToString(" · ")
+                    results.addView(Button(this@MainActivity).apply {
+                        text = "$title\n$detail"
+                        isAllCaps = false
+                        setTextColor(Color.WHITE)
+                        gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                        setPadding(dp(12), dp(8), dp(12), dp(8))
+                        background = rounded()
+                        setOnClickListener {
+                            AlertDialog.Builder(this@MainActivity).setTitle("Use this recording?").setMessage("$title\n$detail")
+                                .setPositiveButton("Use recording") { _, _ -> launchWork {
+                                    replacePlaylistMatch(track, candidate)
+                                    dialog.dismiss()
+                                } }.setNegativeButton("Cancel", null).show()
+                        }
+                    }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
                 }
             } catch (e: CancellationException) { throw e } catch (e: Exception) { results.removeAllViews(); label(e.message ?: "Search failed", results) } }
         }
-        action("Search library", form) { load(false) }; action("Search YouTube", form) { load(true) }
-        dialog.setOnDismissListener { search?.cancel() }; dialog.show(); load(false)
+        action("Search recordings", form) { load() }
+        form.addView(scroll, LinearLayout.LayoutParams(-1, dp(280)))
+        dialog.setOnDismissListener { search?.cancel() }
+        dialog.show()
+        dialog.window?.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
+        load()
+    }
+
+    private suspend fun replacePlaylistMatch(track: Track, candidate: Track) {
+        val body = candidate.json().put("expected_video_id", if (track.hasRecording) track.id else JSONObject.NULL)
+        val saved = Track.from(api.obj(track.matchPath, "PATCH", body)).copy(
+            canManagePlaylist = true, album = candidate.album, albumId = candidate.albumId,
+            uploader = candidate.uploader, channelId = candidate.channelId
+        )
+        if (track.hasRecording) controller?.sendCustomCommand(
+            SessionCommand(PlaybackService.REPLACE_PLAYLIST_RECORDING, Bundle.EMPTY),
+            Bundle().apply {
+                putLong("playlist_id", track.playlistId)
+                putLong("playlist_track_id", track.playlistTrackId)
+                putString("previous_id", track.id)
+                putBundle("replacement", item(saved).toBundleIncludeLocalConfiguration())
+            }
+        )
+        refreshPlaylist(track.playlistId)
+        Toast.makeText(this, "Recording saved", Toast.LENGTH_SHORT).show()
     }
     private fun playlists() {
         action("Import Spotify playlist") { importSpotify() }

@@ -14,6 +14,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.cache.*
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -24,14 +25,22 @@ import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import android.os.Handler
 import android.os.Looper
+
+@UnstableApi
+internal fun PlaybackException.httpResponseError() = generateSequence<Throwable>(this) { it.cause }
+    .filterIsInstance<HttpDataSource.InvalidResponseCodeException>().firstOrNull()
 
 @UnstableApi
 class PlaybackService : MediaSessionService() {
     companion object {
         const val SELECT = "dev.tuneflow.SELECT"
         const val CANCEL_SELECTION = "dev.tuneflow.CANCEL_SELECTION"
+        const val REPLACE_PLAYLIST_RECORDING = "dev.tuneflow.REPLACE_PLAYLIST_RECORDING"
+        const val RECORDING_SKIPPED = "dev.tuneflow.RECORDING_SKIPPED"
+        const val PLAYLIST_RECORDING_FLAGGED = "dev.tuneflow.PLAYLIST_RECORDING_FLAGGED"
     }
     private var stagingPlayer: ExoPlayer? = null
     private var pendingSelection: SettableFuture<SessionResult>? = null
@@ -74,6 +83,75 @@ class PlaybackService : MediaSessionService() {
         staging.setMediaItem(selected); staging.prepare()
         return result
     }
+
+    private fun replacePlaylistRecording(args: Bundle): SessionResult {
+        val replacement = args.getBundle("replacement")?.let(MediaItem::fromBundle)
+            ?: return SessionResult(SessionError.ERROR_BAD_VALUE)
+        val playlistId = args.getLong("playlist_id")
+        val trackId = args.getLong("playlist_track_id")
+        val previousId = args.getString("previous_id")
+        for (index in (0 until player.mediaItemCount).reversed()) {
+            val existing = player.getMediaItemAt(index)
+            if (existing.mediaId != previousId) continue
+            val trackJson = existing.mediaMetadata.extras?.getString("track_json") ?: continue
+            val track = runCatching { JSONObject(trackJson) }.getOrNull() ?: continue
+            if (track.optLong("playlist_id") == playlistId && track.optLong("playlist_track_id") == trackId) {
+                player.replaceMediaItem(index, PlaybackQueue.tagged(replacement,
+                    PlaybackQueue.lane(existing), PlaybackQueue.context(existing)))
+            }
+        }
+        return SessionResult(SessionResult.RESULT_SUCCESS)
+    }
+
+    private fun handlePlaybackFailure(error: PlaybackException) {
+        when (error.httpResponseError()?.responseCode) {
+            404, 410, 502 -> Unit
+            else -> return
+        }
+        val failedPlayer = player
+        val failedItem = failedPlayer.currentMediaItem ?: return
+        handler.post {
+            if (player !== failedPlayer || player.playerError !== error ||
+                player.currentMediaItem?.let(PlaybackQueue::entry) != PlaybackQueue.entry(failedItem)) return@post
+            val index = player.currentMediaItemIndex
+            if (index < 0 || index + 1 >= player.mediaItemCount) return@post
+
+            // Select the next queue entry explicitly so Repeat track cannot replay the failure.
+            player.seekTo(index + 1, 0)
+            player.removeMediaItem(index)
+            player.prepare()
+            val activeSession = session ?: return@post
+            notifyApp(activeSession, RECORDING_SKIPPED, Bundle().apply {
+                putString("title", failedItem.mediaMetadata.title?.toString())
+            })
+            flagFailedRecording(activeSession, failedItem)
+        }
+    }
+
+    private fun flagFailedRecording(activeSession: MediaSession, item: MediaItem) {
+        val json = item.mediaMetadata.extras?.getString("track_json") ?: return
+        val track = runCatching { Track.from(JSONObject(json)) }.getOrNull() ?: return
+        if (!track.canFixMatch) return
+        val playbackApi = api
+        scope.launch {
+            try {
+                playbackApi.call("${track.matchPath}/incorrect-match", "POST",
+                    JSONObject().put("expected_video_id", item.mediaId))
+            } catch (_: IOException) {
+                return@launch
+            }
+            if (session === activeSession) notifyApp(activeSession, PLAYLIST_RECORDING_FLAGGED, Bundle().apply {
+                putLong("playlist_id", track.playlistId)
+            })
+        }
+    }
+
+    private fun notifyApp(activeSession: MediaSession, command: String, args: Bundle) {
+        activeSession.connectedControllers.filter { it.packageName == packageName }.forEach { controller ->
+            activeSession.sendCustomCommand(controller, SessionCommand(command, Bundle.EMPTY), args)
+        }
+    }
+
     private var session: MediaSession? = null
     private lateinit var player: ExoPlayer
     private lateinit var cache: SimpleCache
@@ -135,6 +213,7 @@ class PlaybackService : MediaSessionService() {
                     if (controller.packageName == packageName) {
                         commands.add(SessionCommand(SELECT, Bundle.EMPTY))
                         commands.add(SessionCommand(CANCEL_SELECTION, Bundle.EMPTY))
+                        commands.add(SessionCommand(REPLACE_PLAYLIST_RECORDING, Bundle.EMPTY))
                     }
                     return MediaSession.ConnectionResult.AcceptedResultBuilder(session, controller)
                         .setAvailableSessionCommands(commands.build()).build()
@@ -143,6 +222,7 @@ class PlaybackService : MediaSessionService() {
                     command: SessionCommand, args: Bundle): ListenableFuture<SessionResult> = when (command.customAction) {
                     SELECT -> select(args)
                     CANCEL_SELECTION -> { cancelSelection(); Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS)) }
+                    REPLACE_PLAYLIST_RECORDING -> Futures.immediateFuture(replacePlaylistRecording(args))
                     else -> super.onCustomCommand(session, controller, command, args)
                 }
                 override fun onPlayerCommandRequest(session: MediaSession, controller: MediaSession.ControllerInfo, command: Int): Int {
@@ -153,6 +233,10 @@ class PlaybackService : MediaSessionService() {
                 }
             }).build()
         player.addListener(object : Player.Listener {
+            override fun onPlayerError(error: PlaybackException) {
+                handlePlaybackFailure(error)
+            }
+
             override fun onMediaItemTransition(item: MediaItem?, reason: Int) {
                 recordProgress(activeItem)
                 listenedMs = 0; recordedMs = 0; lastTick = 0; activeDuration = 0; lastNowPlayingMs = 0

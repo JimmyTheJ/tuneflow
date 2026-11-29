@@ -7,6 +7,7 @@ pub mod jellyfin;
 pub mod library;
 pub mod management;
 pub mod media;
+mod playlist_matches;
 pub mod search;
 pub mod spotify;
 

@@ -104,7 +104,7 @@ async fn track_index(s: &Shared, u: &Value, q: &Params) -> Result<Value> {
     let rows = db::all(&s.db, &format!("SELECT {bucket} AS initial,count(*) AS count FROM ({sql}) GROUP BY initial ORDER BY {}", initial_order()), args).await?;
     Ok(json!({"grouping":"initial","groups":rows}))
 }
-async fn tracks(s: &Shared, u: &Value, q: &Params) -> Result<Vec<Value>> {
+pub(crate) async fn tracks(s: &Shared, u: &Value, q: &Params) -> Result<Vec<Value>> {
     let (mut sql, mut args) = track_selection(u, q)?;
     apply_initial(&mut sql, &mut args, q, &initial_bucket("title"), "AND")?;
     let artist_name = "COALESCE(NULLIF(album_artist,''),NULLIF(artist,''),'Unknown artist')";
