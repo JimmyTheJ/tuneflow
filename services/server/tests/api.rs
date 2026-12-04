@@ -1002,3 +1002,196 @@ async fn scrobble_queue_is_cumulative_scoped_and_once_per_play_and_provider() {
     .await;
     assert_eq!(now["status"], "missing_artist");
 }
+
+#[tokio::test]
+#[ignore = "requires FFmpeg and ffprobe on PATH"]
+async fn saved_trim_is_default_keeps_original_and_can_be_restored() {
+    let (dir, s, app) = test_app().await;
+    let root = setup(&app).await;
+    let other = household(&app, &root, "trim-test").await;
+    let audio = dir.path().join("audio_cache");
+    tokio::fs::create_dir(&audio).await.unwrap();
+    let file = audio.join("abcdefghijk.media");
+    let generated = tokio::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=3.14",
+            "-f",
+            "wav",
+        ])
+        .arg(&file)
+        .status()
+        .await
+        .unwrap();
+    assert!(generated.success());
+    let original_bytes = tokio::fs::read(&file).await.unwrap();
+    db::exec(&s.db, "INSERT INTO audio_cache_entries(video_id,file_path,file_size_bytes,mime_type,title,duration_sec) VALUES('abcdefghijk',?,?,'audio/wav','Tone',3)",
+        vec![json!(file.to_string_lossy()), json!(original_bytes.len())]).await.unwrap();
+
+    let (_, playlist) = request(
+        &app,
+        "POST",
+        "/api/playlists",
+        &root,
+        json!({"name":"Trims"}),
+    )
+    .await;
+    let tracks = format!("/api/playlists/{}/tracks", playlist["id"]);
+    let (_, track) = request(
+        &app,
+        "POST",
+        &tracks,
+        &root,
+        json!({"title":"Tone","video_id":"abcdefghijk"}),
+    )
+    .await;
+    let route = format!("{tracks}/{}/trim", track["id"]);
+    let prepare = format!("{route}/prepare");
+    let recording = json!({"expected_video_id":"abcdefghijk"});
+    assert_eq!(
+        request(&app, "POST", &prepare, &other, recording.clone())
+            .await
+            .0,
+        403
+    );
+    let (status, prepared) = request(&app, "POST", &prepare, &root, recording).await;
+    assert_eq!(status, 200, "{prepared}");
+    assert_eq!(prepared["duration_cs"], 314);
+    assert!(prepared["trim"].is_null());
+
+    let save = format!("{route}/save");
+    let mut bounds = json!({"expected_video_id":"abcdefghijk","expected_revision":null,"start_cs":25,"end_cs":315});
+    assert_eq!(
+        request(&app, "POST", &save, &root, bounds.clone()).await.0,
+        400
+    );
+    bounds["end_cs"] = json!(212);
+    let (status, edited) = request(&app, "POST", &save, &root, bounds.clone()).await;
+    assert_eq!(status, 200, "{edited}");
+    let revision = &edited["trim"]["revision"];
+    assert_eq!(request(&app, "POST", &save, &root, bounds).await.0, 409);
+    let (status, admin) = request(&app, "GET", "/api/admin/cache/trims", &root, json!({})).await;
+    assert_eq!(status, 200);
+    assert_eq!(admin["entries"][0]["revision"], *revision);
+    assert_eq!(admin["entries"][0]["updated_by_username"], "root");
+    assert_eq!(
+        request(&app, "GET", "/api/admin/cache/trims", &other, json!({}))
+            .await
+            .0,
+        403
+    );
+
+    let (status, stream) = request(
+        &app,
+        "GET",
+        "/api/music/stream/abcdefghijk",
+        &other,
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(stream["audio_version"], *revision);
+    assert_eq!(stream["duration_sec"], 1.87);
+    assert_eq!(stream["mime_type"], "audio/mp4");
+
+    let audio_get = |uri: &str, bearer: bool, range: Option<&str>| {
+        let mut req = Request::builder().uri(uri);
+        if bearer {
+            req = req.header("Authorization", format!("Bearer {root}"));
+        }
+        if let Some(range) = range {
+            req = req.header("Range", range);
+        }
+        app.clone().oneshot(req.body(Body::empty()).unwrap())
+    };
+    let original = audio_get(stream["original_audio_url"].as_str().unwrap(), false, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        original.into_body().collect().await.unwrap().to_bytes(),
+        original_bytes
+    );
+    let trimmed = audio_get("/api/music/audio/abcdefghijk", true, None)
+        .await
+        .unwrap();
+    assert_eq!(trimmed.headers()["content-type"], "audio/mp4");
+    let trimmed = trimmed.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&trimmed[4..8], b"ftyp");
+    let trim_file = audio.join(format!("abcdefghijk.{}.m4a", revision.as_str().unwrap()));
+    let probe = tokio::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(&trim_file)
+        .output()
+        .await
+        .unwrap();
+    assert!(probe.status.success());
+    let length: f64 = String::from_utf8(probe.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!((length - 1.87).abs() < 0.03, "trim length was {length}");
+    let range = audio_get(
+        stream["audio_url"].as_str().unwrap(),
+        false,
+        Some("bytes=4-7"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(range.status(), 206);
+    assert_eq!(
+        range.into_body().collect().await.unwrap().to_bytes(),
+        "ftyp"
+    );
+
+    let (_, purge) = request(&app, "DELETE", "/api/admin/cache", &root, json!({})).await;
+    assert_eq!(purge["deleted_entries"], 0);
+    assert_eq!(tokio::fs::read(&file).await.unwrap(), original_bytes);
+    let (status, reset) = request(
+        &app,
+        "POST",
+        &format!("{route}/reset"),
+        &root,
+        json!({"expected_video_id":"abcdefghijk","expected_revision":revision}),
+    )
+    .await;
+    assert_eq!(status, 200, "{reset}");
+    assert!(reset["trim"].is_null());
+    assert!(!trim_file.exists());
+    assert_eq!(
+        audio_get(stream["audio_url"].as_str().unwrap(), false, None)
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    let original = audio_get("/api/music/audio/abcdefghijk", true, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        original.into_body().collect().await.unwrap().to_bytes(),
+        original_bytes
+    );
+    assert_eq!(
+        tokio::fs::read_dir(&audio)
+            .await
+            .unwrap()
+            .next_entry()
+            .await
+            .unwrap()
+            .unwrap()
+            .path(),
+        file
+    );
+}

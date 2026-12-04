@@ -40,6 +40,7 @@ import java.util.concurrent.Executor
 /** Native Android Views; the service owns playback independently of this screen. */
 @UnstableApi
 class MainActivity : Activity() {
+    private val TRIM_SECONDS = Regex("""(?:[0-9]+(?:\.[0-9]{0,2})?|\.[0-9]{1,2})""")
     private lateinit var session: Session
     private lateinit var api: Api
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -1133,6 +1134,9 @@ class MainActivity : Activity() {
                 track.hasRecording -> option("Find another recording") { findPlaylistMatch(track) }
                 else -> option("Choose playable match") { findPlaylistMatch(track) }
             }
+            if (track.id.matches(YOUTUBE_RECORDING_ID) && track.blocked.isEmpty()) {
+                option("Trim recording") { trimPlaylistTrack(track) }
+            }
         }
         if (track.canFixMatch) option("Remove from playlist") {
             AlertDialog.Builder(this).setTitle("Remove track?").setMessage(track.title)
@@ -1601,14 +1605,20 @@ class MainActivity : Activity() {
         val defaultQuery = listOf(track.sourceArtist.ifBlank { track.artist }, track.sourceTitle.ifBlank { track.title })
             .map(String::trim).filter(String::isNotEmpty).joinToString(" ")
         val form = box()
-        val query = input("Artist and song", defaultQuery, target = form)
+        val query = input("Artist and song", defaultQuery, target = form).apply {
+            setSingleLine(true)
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
+        }
         val results = box(0)
         val scroll = ScrollView(this).apply { addView(results) }
-        val dialog = AlertDialog.Builder(this).setTitle(if (track.hasRecording) "Find another recording" else "Choose a playable match")
+        val dialog = AlertDialog.Builder(this).setTitle(if (track.hasRecording) "Replace recording" else "Choose a recording")
             .setView(form).setNegativeButton("Close", null).create()
         var search: Job? = null
         fun load() {
             search?.cancel(); results.removeAllViews(); label("Searching…", results)
+            scroll.scrollTo(0, 0)
+            (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
+                .hideSoftInputFromWindow(query.windowToken, 0)
             search = accountScope.launch { try {
                 val term = query.text.toString().trim()
                 val suffix = if (term.isBlank() || term == defaultQuery) "" else "?q=${Api.encode(term)}"
@@ -1623,30 +1633,251 @@ class MainActivity : Activity() {
                     val detail = listOf(provider, candidate.artist, candidate.album,
                         candidate.duration.takeIf { it > 0 }?.let { formatTime(it * 1000) }.orEmpty())
                         .filter(String::isNotBlank).joinToString(" · ")
-                    results.addView(Button(this@MainActivity).apply {
-                        text = "$title\n$detail"
-                        isAllCaps = false
-                        setTextColor(Color.WHITE)
-                        gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                    val choose = View.OnClickListener {
+                        AlertDialog.Builder(this@MainActivity).setTitle("Use this recording?").setMessage("$title\n$detail")
+                            .setPositiveButton("Use recording") { _, _ -> launchWork {
+                                replacePlaylistMatch(track, candidate)
+                                dialog.dismiss()
+                            } }.setNegativeButton("Cancel", null).show()
+                    }
+                    val row = LinearLayout(this@MainActivity).apply {
+                        gravity = Gravity.CENTER_VERTICAL
                         setPadding(dp(12), dp(8), dp(12), dp(8))
                         background = rounded()
-                        setOnClickListener {
-                            AlertDialog.Builder(this@MainActivity).setTitle("Use this recording?").setMessage("$title\n$detail")
-                                .setPositiveButton("Use recording") { _, _ -> launchWork {
-                                    replacePlaylistMatch(track, candidate)
-                                    dialog.dismiss()
-                                } }.setNegativeButton("Cancel", null).show()
+                        minimumHeight = dp(64)
+                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                        setOnClickListener(choose)
+                    }
+                    val artwork = ImageView(this@MainActivity).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
+                    row.addView(artwork, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(12) })
+                    loadArtwork(artwork, candidate.artwork.takeIf(String::isNotBlank)
+                        ?.let { if (it.startsWith('/')) accountServer + it else it })
+                    val copy = text("$title\n$detail", 16f).apply {
+                        setPadding(0, 0, 0, 0)
+                        if (detail.isNotEmpty()) {
+                            text = android.text.SpannableString(text).apply {
+                                setSpan(android.text.style.ForegroundColorSpan(secondary), title.length + 1, length, 0)
+                                setSpan(android.text.style.RelativeSizeSpan(0.82f), title.length + 1, length, 0)
+                            }
                         }
-                    }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+                        isFocusable = true
+                        setOnClickListener(choose)
+                    }
+                    row.addView(copy, LinearLayout.LayoutParams(0, -2, 1f))
+                    results.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
                 }
             } catch (e: CancellationException) { throw e } catch (e: Exception) { results.removeAllViews(); label(e.message ?: "Search failed", results) } }
         }
         action("Search recordings", form) { load() }
-        form.addView(scroll, LinearLayout.LayoutParams(-1, dp(280)))
-        dialog.setOnDismissListener { search?.cancel() }
+        query.setOnEditorActionListener { _, action, _ ->
+            if (action == android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH) { load(); true } else false
+        }
+        form.addView(scroll, LinearLayout.LayoutParams(-1, (resources.displayMetrics.heightPixels * 0.48).toInt()))
+        authDialog?.dismiss()
+        authDialog = dialog
+        dialog.setOnDismissListener { search?.cancel(); if (authDialog === dialog) authDialog = null }
         dialog.show()
-        dialog.window?.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN or WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         load()
+    }
+
+    private fun trimPlaylistTrack(track: Track) {
+        val form = box()
+        val scroll = ScrollView(this).apply { addView(form) }
+        val dialog = showAuthDialog(AlertDialog.Builder(this)
+            .setTitle("Trim recording").setView(scroll).setNegativeButton("Close", null))
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN or WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+
+        var request: Job? = null
+        var preview: android.media.MediaPlayer? = null
+        var previewLimit: Int? = null
+        val finishPreview = object : Runnable {
+            override fun run() {
+                val player = preview ?: return
+                val limit = previewLimit ?: return
+                if (!player.isPlaying) return
+                if (player.currentPosition >= limit) {
+                    preview = null
+                    player.release()
+                } else tick.postDelayed(this, 20)
+            }
+        }
+        fun stopPreview() {
+            tick.removeCallbacks(finishPreview)
+            preview?.release()
+            preview = null
+        }
+        dialog.setOnDismissListener {
+            request?.cancel()
+            stopPreview()
+            if (authDialog === dialog) authDialog = null
+        }
+
+        fun load(action: String, body: JSONObject, onDone: (JSONObject) -> Unit, onError: (String) -> Unit) {
+            request = accountScope.launch {
+                try {
+                    onDone(api.obj("${track.matchPath}/trim/$action", "POST", body.put("expected_video_id", track.id)))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    onError(e.message ?: "Could not update the recording")
+                }
+            }
+        }
+
+        fun showEditor(editor: JSONObject, feedback: String = "") {
+            form.removeAllViews()
+            label(track.title, form)
+            label("The trim applies everywhere this recording plays. You can preview or restore the original here.", form)
+            val duration = editor.getInt("duration_cs")
+            val trim = editor.optJSONObject("trim")
+            label("Keep audio between these times (${trimSeconds(duration)} s original)", form)
+            fun field(name: String, value: Int): Pair<EditText, SeekBar> {
+                label("$name time (seconds)", form)
+                val controls = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+                val slider = SeekBar(this).apply { max = duration; progress = value; contentDescription = "$name time slider" }
+                controls.addView(slider, LinearLayout.LayoutParams(0, dp(48), 1f))
+                val number = EditText(this).apply {
+                    setSingleLine(true)
+                    inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+                    contentDescription = "$name time in seconds"
+                    setText(trimSeconds(value))
+                }
+                controls.addView(number, LinearLayout.LayoutParams(dp(100), -2))
+                form.addView(controls)
+                return number to slider
+            }
+            val (start, startSlider) = field("Start", trim?.getInt("start_cs") ?: 0)
+            val (end, endSlider) = field("End", trim?.getInt("end_cs") ?: duration)
+            val status = text(feedback, 14f, secondary)
+            form.addView(status)
+
+            fun playPreview(path: String, from: Int = 0, until: Int? = null) {
+                stopPreview()
+                controller?.pause()
+                previewLimit = until?.times(10)
+                val player = android.media.MediaPlayer()
+                preview = player
+                try {
+                    player.setDataSource(accountServer + path)
+                    fun begin() { player.start(); if (previewLimit != null) tick.post(finishPreview) }
+                    player.setOnPreparedListener {
+                        if (from == 0) begin() else player.seekTo(from * 10L, android.media.MediaPlayer.SEEK_CLOSEST)
+                    }
+                    player.setOnSeekCompleteListener { begin() }
+                    player.setOnCompletionListener { stopPreview() }
+                    player.setOnErrorListener { _, _, _ ->
+                        stopPreview()
+                        status.text = "Could not play the preview"
+                        true
+                    }
+                    player.prepareAsync()
+                } catch (e: Exception) {
+                    stopPreview()
+                    status.text = e.message ?: "Could not play the preview"
+                }
+            }
+
+            val originalUrl = editor.getString("original_audio_url")
+            val playOriginal = action("Play original", form) { playPreview(originalUrl) }
+            val playSelection = action("Preview selection", form) {
+                val from = trimCentiseconds(start.text.toString())
+                val finish = trimCentiseconds(end.text.toString())
+                if (from != null && finish != null && from in 0 until finish && finish <= duration) {
+                    playPreview(originalUrl, from, finish)
+                }
+            }
+            val playSaved = editor.optString("trim_audio_url").takeIf(String::isNotBlank)?.let { url ->
+                action("Play saved trim", form) { playPreview(url) }
+            }
+            action("Stop preview", form) { stopPreview() }
+
+            val save = action("Save trim", form) {}
+            val reset = if (trim != null) action("Restore original", form) {} else null
+            var saving = false
+            fun sync() {
+                val from = trimCentiseconds(start.text.toString())
+                val until = trimCentiseconds(end.text.toString())
+                if (from != null) startSlider.progress = from.coerceIn(0, duration)
+                if (until != null) endSlider.progress = until.coerceIn(0, duration)
+                val valid = from != null && until != null && from >= 0 && from < until && until <= duration
+                val dirty = from != (trim?.getInt("start_cs") ?: 0) || until != (trim?.getInt("end_cs") ?: duration)
+                playSelection.isEnabled = valid && !saving
+                save.isEnabled = valid && dirty && !saving
+                if (!saving && feedback.isEmpty()) status.text = if (valid) "" else "Enter a start before the end, using up to two decimal places."
+            }
+            fun bind(number: EditText, slider: SeekBar, bound: (Int) -> Int) {
+                number.addTextChangedListener(object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { sync() }
+                    override fun afterTextChanged(s: Editable?) {}
+                })
+                number.setOnFocusChangeListener { _, focused ->
+                    if (!focused) trimCentiseconds(number.text.toString())?.let { number.setText(trimSeconds(it)) }
+                }
+                slider.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
+                        if (fromUser) number.setText(trimSeconds(bound(progress)))
+                    }
+                    override fun onStartTrackingTouch(bar: SeekBar) {}
+                    override fun onStopTrackingTouch(bar: SeekBar) {}
+                })
+            }
+            bind(start, startSlider) { it.coerceAtMost(((trimCentiseconds(end.text.toString()) ?: duration) - 1).coerceIn(0, duration)) }
+            bind(end, endSlider) { it.coerceAtLeast(((trimCentiseconds(start.text.toString()) ?: 0).coerceIn(0, duration - 1)) + 1) }
+
+            fun submit(action: String) {
+                stopPreview()
+                saving = true
+                val buttons = listOf(start, end, startSlider, endSlider, playOriginal, playSelection, playSaved, save, reset)
+                buttons.forEach { it?.isEnabled = false }
+                dialog.getButton(AlertDialog.BUTTON_NEGATIVE).isEnabled = false
+                dialog.setCancelable(false)
+                status.text = "Applying…"
+                val body = JSONObject().put("expected_revision", trim?.optString("revision") ?: JSONObject.NULL)
+                if (action == "save") {
+                    body.put("start_cs", trimCentiseconds(start.text.toString()))
+                    body.put("end_cs", trimCentiseconds(end.text.toString()))
+                }
+                fun unlock() {
+                    dialog.getButton(AlertDialog.BUTTON_NEGATIVE).isEnabled = true
+                    dialog.setCancelable(true)
+                }
+                load(action, body, {
+                    unlock()
+                    showEditor(it, if (action == "save") "Trim saved as the default." else "Original restored as the default.")
+                }, { error ->
+                    unlock()
+                    saving = false
+                    buttons.forEach { it?.isEnabled = true }
+                    sync()
+                    status.text = error
+                })
+            }
+            save.setOnClickListener { submit("save") }
+            reset?.setOnClickListener { submit("reset") }
+            sync()
+        }
+
+        fun prepare() {
+            form.removeAllViews()
+            label("Preparing the original recording…", form)
+            load("prepare", JSONObject(), { showEditor(it) }, {
+                form.removeAllViews()
+                label(it, form)
+                action("Retry", form) { prepare() }
+            })
+        }
+        prepare()
+    }
+
+    private fun trimSeconds(cs: Int) = String.format(java.util.Locale.US, "%.2f", cs / 100.0)
+    private fun trimCentiseconds(value: String): Int? {
+        val normalized = value.replace(',', '.')
+        if (!TRIM_SECONDS.matches(normalized)) return null
+        val seconds = normalized.toDoubleOrNull() ?: return null
+        if (seconds * 100 > Int.MAX_VALUE) return null
+        return kotlin.math.round(seconds * 100).toInt()
     }
 
     private suspend fun replacePlaylistMatch(track: Track, candidate: Track) {
@@ -1702,6 +1933,7 @@ class MainActivity : Activity() {
         if (permission("set_parent_pin")) action("Parent PIN") { editParentPin() }
         if (user.optBoolean("is_root_admin")) {
             action("Volume normalization") { normalizationSettings() }
+            action("Modified recordings") { cachedTrims() }
             action("Create household") { createHousehold() }
         }
         action("Sign out") {
@@ -1717,6 +1949,33 @@ class MainActivity : Activity() {
             }
         }
     }
+    private fun cachedTrims(offset: Int = 0) {
+        screenJob?.cancel()
+        backAction = { home() }
+        frame("Modified recordings", detail = true)
+        label("Saved trims and their originals are kept in the server cache.")
+        screenJob = accountScope.launch {
+            try {
+                val result = api.obj("admin/cache/trims?offset=$offset")
+                val entries = result.getJSONArray("entries").objects()
+                if (entries.isEmpty()) label("No modified recordings")
+                for (entry in entries) {
+                    val title = entry.optString("title").takeUnless { it.isBlank() || it == "null" } ?: entry.getString("video_id")
+                    val artist = entry.optString("artist").takeUnless { it.isBlank() || it == "null" }
+                    val editor = entry.optString("updated_by_username").takeUnless { it.isBlank() || it == "null" }
+                    content.addView(text(listOfNotNull(title, artist).joinToString(" · "), 17f))
+                    val start = trimSeconds(entry.getInt("start_cs"))
+                    val end = trimSeconds(entry.getInt("end_cs"))
+                    val duration = trimSeconds(entry.getInt("original_duration_cs"))
+                    label("$start–$end s of $duration s · ${entry.getString("video_id")}")
+                    label(listOfNotNull(entry.getString("updated_at") + " UTC", editor).joinToString(" · "))
+                }
+                if (offset > 0) action("Previous page") { cachedTrims(offset - 25) }
+                if (result.optBoolean("has_more")) action("Next page") { cachedTrims(offset + 25) }
+            } catch (e: CancellationException) { throw e } catch (e: Exception) { showError(e) }
+        }
+    }
+
     private fun normalizationSettings() = launchWork {
         val settings = api.obj("admin/normalization")
         val form = box()

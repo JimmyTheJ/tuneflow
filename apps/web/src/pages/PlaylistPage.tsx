@@ -1,4 +1,4 @@
-import { ArrowLeft, GripVertical, Link, MoreHorizontal, Play, Shuffle, Trash2, X } from "lucide-react";
+import { ArrowLeft, GripVertical, Link, MoreHorizontal, Play, Scissors, Shuffle, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
@@ -6,6 +6,7 @@ import { EditablePlaylistTitle } from "@/components/EditablePlaylistTitle";
 import { EqBulkWarningModal } from "@/components/EqBulkWarningModal";
 import { EqProfilePickerModal } from "@/components/EqProfilePickerModal";
 import { PlaylistMatchDialog } from "@/components/PlaylistMatchDialog";
+import { PlaylistTrimDialog } from "@/components/PlaylistTrimDialog";
 import { PlaylistDownloadButton } from "@/components/PlaylistDownloadButton";
 import { TrackRow } from "@/components/TrackRow";
 import { TrackThumb } from "@/components/TrackThumb";
@@ -31,6 +32,7 @@ export function PlaylistPage() {
     return () => document.removeEventListener("pointerdown", close);
   }, []);
   const [matchTrack, setMatchTrack] = useState<PlaylistTrack | null>(null);
+  const [trimTrack, setTrimTrack] = useState<(PlaylistTrack & { video_id: string }) | null>(null);
   const [playlist, setPlaylist] = useState<PlaylistDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [draggedIndex, setDraggedIndex] = useState<number | null>(null);
@@ -359,7 +361,10 @@ export function PlaylistPage() {
               </div>
               {canManage ? (
               <>
-              <IconButton label={`Choose playable match for ${track.title}`} size="sm" onClick={() => setMatchTrack(track)}><Link className="size-4" /></IconButton>
+              {isPlayablePlaylistTrack(track) && /^[\w-]{11}$/.test(track.video_id) && (
+                <IconButton label={`Trim ${track.title}`} size="sm" onClick={() => setTrimTrack(track)}><Scissors className="size-4" /></IconButton>
+              )}
+              <IconButton label={`Replace recording for ${track.title}`} size="sm" onClick={() => setMatchTrack(track)}><Link className="size-4" /></IconButton>
               <IconButton
                 label={`Remove ${track.title} from playlist`}
                 size="sm"
@@ -378,6 +383,7 @@ export function PlaylistPage() {
       </div>
 
       {matchTrack && <PlaylistMatchDialog key={matchTrack.id} playlistId={playlist.id} track={matchTrack} onClose={() => setMatchTrack(null)} onLinked={load} />}
+      {trimTrack && <PlaylistTrimDialog key={trimTrack.id} playlistId={playlist.id} trackId={trimTrack.id} videoId={trimTrack.video_id} title={trimTrack.title} onClose={() => setTrimTrack(null)} />}
       <EqProfilePickerModal
         visible={eqPickerOpen}
         title="Assign EQ to playlist"

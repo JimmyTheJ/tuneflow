@@ -15,6 +15,8 @@ import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
+internal val YOUTUBE_RECORDING_ID = Regex("[A-Za-z0-9_-]{11}")
+
 data class Track(val id: String, val title: String, val artist: String, val duration: Long = 0, val artwork: String = "", val blocked: String = "",
                  val album: String = "", val albumId: String = "", val albumArtist: String = "", val discNumber: Int? = null, val trackNumber: Int? = null,
                  val sourceTitle: String = "", val uploader: String = "", val channelId: String = "",

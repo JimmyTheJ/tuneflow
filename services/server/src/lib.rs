@@ -11,6 +11,7 @@ mod normalization;
 mod playlist_matches;
 pub mod search;
 pub mod spotify;
+mod trims;
 
 use crate::error::{ApiError, Result};
 use axum::{
@@ -70,6 +71,8 @@ pub struct App {
     pub limits: Mutex<HashMap<String, (Instant, u32)>>,
     pub metrics: Metrics,
     normalization: normalization::Analyzer,
+    audio_cache_gate: Mutex<()>,
+    trim_slot: Semaphore,
 }
 pub type Shared = Arc<App>;
 pub type Params = HashMap<String, String>;
@@ -143,6 +146,8 @@ impl App {
             limits: Mutex::new(HashMap::new()),
             metrics: Metrics::default(),
             normalization: normalization::Analyzer::new(),
+            audio_cache_gate: Mutex::new(()),
+            trim_slot: Semaphore::new(1),
         }))
     }
 }

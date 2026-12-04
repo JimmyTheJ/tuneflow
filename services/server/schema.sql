@@ -225,6 +225,18 @@ CREATE TABLE IF NOT EXISTS audio_cache_loudness (
   true_peak_dbtp REAL
 );
 
+CREATE TABLE IF NOT EXISTS audio_cache_trims (
+  video_id TEXT PRIMARY KEY REFERENCES audio_cache_entries(video_id) ON DELETE CASCADE,
+  revision TEXT NOT NULL,
+  file_path TEXT NOT NULL,
+  file_size_bytes INTEGER NOT NULL,
+  original_duration_cs INTEGER NOT NULL,
+  start_cs INTEGER NOT NULL,
+  end_cs INTEGER NOT NULL,
+  updated_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE TABLE IF NOT EXISTS catalog_cache_entries (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   cache_key TEXT NOT NULL UNIQUE,

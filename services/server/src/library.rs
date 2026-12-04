@@ -300,6 +300,17 @@ pub async fn handle(
             }
             if let Some(vid) = path.strip_prefix("music/stream/") {
                 media::stream_info(s, u, vid).await?
+            } else if let Some(vid) = path.strip_prefix("music/audio-version/") {
+                if !media::youtube_id(vid) {
+                    return Err(ApiError::bad("Invalid YouTube ID"));
+                }
+                let edit = crate::trims::cached(s, vid).await?;
+                let original = media::cached_original(s, vid).await?;
+                auth::enforce(s, u, original.as_ref(), false).await?;
+                return Ok((
+                    [("cache-control", "private, no-store")],
+                    Json(json!({"version":edit.as_ref().map_or("original", |row| text(row, "revision"))})),
+                ).into_response());
             } else if let Some(album) = path.strip_prefix("library/albums/") {
                 let mut q = q.clone();
                 q.insert("album_id".into(), album.into());

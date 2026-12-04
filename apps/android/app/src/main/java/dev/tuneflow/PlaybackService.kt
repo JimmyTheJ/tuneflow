@@ -14,6 +14,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.datasource.cache.*
@@ -249,7 +250,30 @@ class PlaybackService : MediaSessionService() {
         val source = CacheDataSource.Factory().setCache(cache)
             .setUpstreamDataSourceFactory(DefaultDataSource.Factory(this, authenticatedSource))
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-        sources = DefaultMediaSourceFactory(source)
+        val versionedSource = DataSource.Factory {
+            // Each media source pins one revision so later byte ranges use the same file.
+            val versions = mutableMapOf<String, String>()
+            ResolvingDataSource.Factory(source) { request ->
+                val url = request.uri.toString().toHttpUrlOrNull()
+                val video = url?.pathSegments?.lastOrNull()
+                if (url != null && url.scheme == origin.scheme && url.host == origin.host && url.port == origin.port &&
+                    url.pathSegments.take(3) == listOf("api", "music", "audio") && video?.matches(YOUTUBE_RECORDING_ID) == true) {
+                    val version = url.queryParameter("version") ?: versions.getOrPut(video) {
+                        try {
+                            runBlocking { accountApi.obj("music/audio-version/${Api.encode(video)}").getString("version") }
+                        } catch (e: ApiException) {
+                            if (e.status != 404) throw e
+                            "original"
+                        }
+                    }
+                    val revised = url.newBuilder().setQueryParameter("version", version).build().toString()
+                    val key = request.key ?: "$identity|$video"
+                    request.buildUpon().setUri(revised)
+                        .setKey(if (version == "original") key else "$key|$version").build()
+                } else request
+            }.createDataSource()
+        }
+        sources = DefaultMediaSourceFactory(versionedSource)
         player = ExoPlayer.Builder(this)
             .setMediaSourceFactory(sources)
             .setLoadControl(DefaultLoadControl.Builder().setBufferDurationsMs(15000, 60000, 1000, 2000).build())

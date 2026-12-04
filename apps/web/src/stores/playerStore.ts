@@ -112,11 +112,11 @@ function normalizeSelection(
   stream: StreamInfo | null,
 ): StreamSelection {
   let next = { ...selection };
-  if (!next.audio && !next.video) {
-    next = { ...DEFAULT_SELECTION };
-  }
   if (next.video && stream && !stream.has_video) {
     next.video = false;
+  }
+  if (!next.audio && !next.video) {
+    next = { ...DEFAULT_SELECTION };
   }
   return next;
 }
@@ -921,7 +921,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     listeningSession = new ListeningSession(track, listeningSink);
 
     const selection = normalizeSelection(get().streamSelection, get().stream);
-    const adopted = tryAdoptPrefetch(track, selection);
+    let adopted = tryAdoptPrefetch(track, selection);
     if (!adopted) {
       invalidatePrefetch();
     }
@@ -980,6 +980,18 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     let pendingMedia: HTMLMediaElement | null = adopted?.media ?? null;
 
     try {
+      if (adopted?.stream.audio_version) {
+        const current = await api.getAudioVersion(track.video_id).catch(() => null);
+        if (!isActiveGeneration(generation)) {
+          disposeMedia(pendingMedia);
+          return;
+        }
+        if (current?.version !== adopted.stream.audio_version) {
+          disposeMedia(pendingMedia);
+          pendingMedia = null;
+          adopted = null;
+        }
+      }
       let stream = adopted?.stream ?? null;
       if (!stream) {
         stream = await api.getStream(track.video_id, track);

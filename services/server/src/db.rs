@@ -83,6 +83,7 @@ pub fn value(row: &SqliteRow) -> Value {
                 | "search_force_clean"
                 | "cache_enabled"
                 | "has_video"
+                | "has_saved_trim"
                 | "scrobbling_enabled"
                 | "is_default"
                 | "explicit"

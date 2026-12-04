@@ -199,6 +199,8 @@ pub async fn personal(
  ("GET",["tracks",tid,"alternatives"])=>{
  let track=playlist_matches::read(s,pid,tid.parse().map_err(|_|ApiError::missing())?).await?;
  playlist_matches::alternatives(s,u,track,q).await},
+ ("POST",["tracks",tid,"trim",action @ ("prepare"|"save"|"reset")])=>
+ crate::trims::edit_playlist_track(s,u,pid,tid.parse().map_err(|_|ApiError::missing())?,action,&b).await,
  ("PATCH",["tracks",tid])=>{
  track_body(&b)?;
  playlist_matches::replace(s,u,pid,tid.parse().map_err(|_|ApiError::missing())?,&b).await},

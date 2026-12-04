@@ -356,12 +356,24 @@ async fn admin(s: &Shared, path: &str, q: &Params, m: &Method, b: Value) -> Resu
             Ok(v)
         }
         ("GET", "admin/cache/entries") => {
-            let mut rows=db::all(&s.db,"SELECT a.*,u.username cached_by_username FROM audio_cache_entries a LEFT JOIN users u ON u.id=a.cached_by_user_id ORDER BY a.last_accessed_at DESC LIMIT ? OFFSET ?",vec![json!(number(q,"limit",50,1,200)),json!(number(q,"offset",0,0,1_000_000))]).await?;
+            let mut rows = db::all(
+                &s.db,
+                "SELECT a.*,u.username cached_by_username,t.video_id IS NOT NULL AS has_saved_trim
+                FROM audio_cache_entries a LEFT JOIN users u ON u.id=a.cached_by_user_id
+                LEFT JOIN audio_cache_trims t ON t.video_id=a.video_id
+                ORDER BY a.last_accessed_at DESC LIMIT ? OFFSET ?",
+                vec![
+                    json!(number(q, "limit", 50, 1, 200)),
+                    json!(number(q, "offset", 0, 0, 1_000_000)),
+                ],
+            )
+            .await?;
             for r in &mut rows {
                 r["users"]=json!(db::all(&s.db,"SELECT a.user_id,u.username,u.display_name,a.first_accessed_at,a.last_accessed_at FROM audio_cache_access a JOIN users u ON u.id=a.user_id WHERE a.cache_entry_id=?",vec![r["id"].clone()]).await?);
             }
             Ok(json!(rows))
         }
+        ("GET", "admin/cache/trims") => crate::trims::list(s, q).await,
         ("DELETE", "admin/cache/catalog") | ("POST", "admin/cache/catalog/cleanup") => {
             let n = db::one(
                 &s.db,
@@ -385,9 +397,11 @@ async fn admin(s: &Shared, path: &str, q: &Params, m: &Method, b: Value) -> Resu
     }
 }
 async fn purge(s: &Shared, path: &str, q: &Params, b: &Value) -> Result<Value> {
+    let _guard = s.audio_cache_gate.lock().await;
     let rows = db::all(
         &s.db,
-        "SELECT * FROM audio_cache_entries ORDER BY last_accessed_at",
+        "SELECT * FROM audio_cache_entries a WHERE NOT EXISTS
+           (SELECT 1 FROM audio_cache_trims t WHERE t.video_id=a.video_id) ORDER BY last_accessed_at",
         vec![],
     )
     .await?;

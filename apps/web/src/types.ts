@@ -202,6 +202,23 @@ export type PlaylistVisibility = "private" | "household";
 export type PlaylistSourceType = "manual" | "youtube" | "spotify";
 export type MatchStatus = "pending" | "matched" | "unmatched";
 
+export type AudioTrim = { revision: string; start_cs: number; end_cs: number };
+export type AudioTrimEditor = {
+  duration_cs: number;
+  original_audio_url: string;
+  trim_audio_url?: string;
+  trim: AudioTrim | null;
+};
+export type CachedAudioTrim = AudioTrim & {
+  video_id: string;
+  title: string | null;
+  artist: string | null;
+  original_duration_cs: number;
+  file_size_bytes: number;
+  updated_at: string;
+  updated_by_username: string | null;
+};
+
 export type PlaylistMatchSummary = {
   matched: number;
   unmatched: number;
@@ -289,6 +306,8 @@ export type StreamSelection = {
 
 export type StreamInfo = Track & {
   audio_url: string;
+  original_audio_url?: string;
+  audio_version?: string;
   video_url?: string | null;
   mime_type?: string;
   video_mime_type?: string | null;
@@ -433,6 +452,7 @@ export type CacheAccessUser = {
 
 export type CacheEntry = {
   video_id: string;
+  has_saved_trim?: boolean;
   title: string | null;
   artist: string | null;
   file_size_bytes: number;

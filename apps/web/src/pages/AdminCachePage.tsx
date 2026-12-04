@@ -1,14 +1,83 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "@/lib/api";
+import { getApiUrl } from "@/lib/settings";
 import { useAuthStore } from "@/stores/authStore";
-import type { CacheEntry, CacheSettings, CacheStats, User } from "@/types";
+import type { CacheEntry, CacheSettings, CacheStats, CachedAudioTrim, StreamInfo, User } from "@/types";
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function CachedTrims() {
+  const [offset, setOffset] = useState(0);
+  const [page, setPage] = useState<{ entries: CachedAudioTrim[]; has_more: boolean } | null>(null);
+  const [error, setError] = useState("");
+  const [preview, setPreview] = useState<StreamInfo | null>(null);
+  const [previewing, setPreviewing] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    void api.listCachedTrims(offset, controller.signal)
+      .then(result => { if (!controller.signal.aborted) setPage(result); })
+      .catch(err => { if (!controller.signal.aborted) setError(err instanceof Error ? err.message : "Could not load saved trims"); });
+    return () => controller.abort();
+  }, [offset]);
+
+  async function listen(entry: CachedAudioTrim) {
+    setPreview(null);
+    setPreviewing(true);
+    setError("");
+    try {
+      const stream = await api.getStream(entry.video_id);
+      if (stream.audio_version !== entry.revision) throw new Error("This trim has changed. Refresh the cache page.");
+      setPreview(stream);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not load audio");
+    } finally {
+      setPreviewing(false);
+    }
+  }
+
+  const move = (next: number) => {
+    setPage(null);
+    setPreview(null);
+    setError("");
+    setOffset(next);
+  };
+  return (
+    <div className="card">
+      <h2>Modified recordings</h2>
+      <p className="muted">Saved trims play by default. Both versions are kept during cache cleanup and clearing.</p>
+      {error && <p className="error" role="alert">{error}</p>}
+      {!page && !error && <p role="status">Loading modified recordings…</p>}
+      {page?.entries.length === 0 && <p className="muted">No modified recordings.</p>}
+      {page?.entries.map(entry => (
+        <div key={entry.video_id} className="flex flex-wrap items-center justify-between gap-2 border-t border-border py-3">
+          <div className="min-w-0">
+            <div className="break-words font-medium">{entry.title || entry.video_id}{entry.artist && ` · ${entry.artist}`}</div>
+            <div className="text-sm text-text-secondary">
+              {entry.video_id} · {(entry.start_cs / 100).toFixed(2)}–{(entry.end_cs / 100).toFixed(2)} s of {(entry.original_duration_cs / 100).toFixed(2)} s · {formatBytes(entry.file_size_bytes)}
+            </div>
+            <div className="text-xs text-text-secondary">
+              {new Date(entry.updated_at.replace(" ", "T") + "Z").toLocaleString()}{entry.updated_by_username && ` · ${entry.updated_by_username}`}
+            </div>
+          </div>
+          <button className="btn-secondary" disabled={previewing} onClick={() => void listen(entry)}>Compare audio</button>
+          {preview?.video_id === entry.video_id && <div className="grid w-full gap-2 sm:grid-cols-2">
+            <label>Original<audio controls preload="none" className="w-full" src={`${getApiUrl()}${preview.original_audio_url}`} /></label>
+            <label>Saved trim<audio controls preload="none" className="w-full" src={`${getApiUrl()}${preview.audio_url}`} /></label>
+          </div>}
+        </div>
+      ))}
+      {(offset > 0 || page?.has_more) && <div className="flex gap-2">
+        <button className="btn-secondary" disabled={!page || !offset || previewing} onClick={() => move(offset - 25)}>Previous</button>
+        <button className="btn-secondary" disabled={!page?.has_more || previewing} onClick={() => move(offset + 25)}>Next</button>
+      </div>}
+    </div>
+  );
 }
 
 export function AdminCachePage() {
@@ -111,7 +180,7 @@ export function AdminCachePage() {
   };
 
   const clearAll = async () => {
-    if (!window.confirm("Delete the entire audio cache? This cannot be undone.")) return;
+    if (!window.confirm("Clear unmodified audio from the cache? Saved trims and their originals will be kept.")) return;
     setError(null);
     try {
       const result = await api.clearCache();
@@ -197,15 +266,15 @@ export function AdminCachePage() {
     if (!window.confirm(`Delete cached audio for ${videoId}?`)) return;
     setError(null);
     try {
-      await api.clearCacheEntry(videoId);
-      setMessage(`Removed ${videoId} from cache`);
+      const result = await api.clearCacheEntry(videoId);
+      setMessage(result.deleted_entries > 0 ? `Removed ${videoId} from cache` : "No cache entry removed");
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not delete entry");
     }
   };
 
-  const visibleVideoIds = entries.map((entry) => entry.video_id);
+  const visibleVideoIds = entries.filter(entry => !entry.has_saved_trim).map(entry => entry.video_id);
   const allVisibleSelected =
     visibleVideoIds.length > 0 && visibleVideoIds.every((videoId) => selectedVideoIds.has(videoId));
   const someVisibleSelected = visibleVideoIds.some((videoId) => selectedVideoIds.has(videoId));
@@ -262,6 +331,7 @@ export function AdminCachePage() {
       </p>
       {error ? <p className="error">{error}</p> : null}
       {message ? <p className="accent">{message}</p> : null}
+      <CachedTrims />
 
       {stats ? (
         <>
@@ -392,7 +462,7 @@ export function AdminCachePage() {
       <div className="card">
         <h2>Clear audio cache</h2>
         <button type="button" className="btn-secondary btn-block" onClick={() => void clearAll()}>
-          Clear entire cache
+          Clear unmodified audio
         </button>
         <select className="input" value={purgeUserId} onChange={(e) => setPurgeUserId(e.target.value)}>
           <option value="">Select user to clear…</option>
@@ -431,13 +501,14 @@ export function AdminCachePage() {
           <label className="muted cache-select-all">
             <input
               type="checkbox"
+              disabled={visibleVideoIds.length === 0}
               checked={allVisibleSelected}
               ref={(input) => {
                 if (input) input.indeterminate = someVisibleSelected && !allVisibleSelected;
               }}
               onChange={() => toggleSelectAllVisible()}
             />{" "}
-            Select all shown
+            Select removable entries
           </label>
           <button
             type="button"
@@ -455,6 +526,7 @@ export function AdminCachePage() {
           <label className="cache-entry-select">
             <input
               type="checkbox"
+              disabled={entry.has_saved_trim}
               checked={selectedVideoIds.has(entry.video_id)}
               onChange={() => toggleSelected(entry.video_id)}
             />
@@ -471,9 +543,9 @@ export function AdminCachePage() {
               {entry.users.map((u) => u.display_name).join(", ") || "No access records"}
             </div>
           </div>
-          <button type="button" className="btn-secondary" onClick={() => void deleteEntry(entry.video_id)}>
-            Delete
-          </button>
+          {entry.has_saved_trim ? <span className="muted">Original kept with trim</span> : (
+            <button type="button" className="btn-secondary" onClick={() => void deleteEntry(entry.video_id)}>Delete</button>
+          )}
         </div>
       ))}
 

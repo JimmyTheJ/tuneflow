@@ -1,6 +1,8 @@
 import type {
   AiInsights,
   AiRecommendations,
+  AudioTrimEditor,
+  CachedAudioTrim,
   CacheEntry,
   CachePurgeResult,
   CacheSettings,
@@ -222,6 +224,8 @@ export const api = {
     const query = params.toString();
     return request<StreamInfo>(`/api/music/stream/${videoId}${query ? `?${query}` : ""}`);
   },
+  getAudioVersion: (videoId: string) =>
+    executeRequest<{ version: string }>(`/api/music/audio-version/${encodeURIComponent(videoId)}`),
   listPlaylists: (scope: "mine" | "household" = "mine") =>
     request<Playlist[]>(`/api/playlists?scope=${scope}`),
   getPlaylist: (id: number) => request<PlaylistDetail>(`/api/playlists/${id}`),
@@ -236,10 +240,22 @@ export const api = {
     id: number,
     payload: { name?: string; description?: string; visibility?: "private" | "household" },
   ) => request<Playlist>(`/api/playlists/${id}`, { method: "PATCH", body: payload }),
-  linkPlaylistTrack: (playlistId: number, trackId: number, track: Track) =>
+  playlistAlternatives: (playlistId: number, trackId: number, query: string, signal: AbortSignal) =>
+    request<{ tracks: Track[]; youtube_error: string | null }>(
+      `/api/playlists/${playlistId}/tracks/${trackId}/alternatives?${new URLSearchParams(query ? { q: query } : {})}`,
+      { signal },
+    ),
+  linkPlaylistTrack: (playlistId: number, trackId: number, track: Track, expectedVideoId: string | null) =>
     request<PlaylistDetail["tracks"][number]>(`/api/playlists/${playlistId}/tracks/${trackId}`, {
-      method: "PATCH", body: track,
+      method: "PATCH", body: { ...track, expected_video_id: expectedVideoId },
     }),
+  editPlaylistTrim: (playlistId: number, trackId: number, action: "prepare" | "save" | "reset", body: {
+    expected_video_id: string; expected_revision?: string | null; start_cs?: number; end_cs?: number;
+  }, signal?: AbortSignal) => executeRequest<AudioTrimEditor>(
+    `/api/playlists/${playlistId}/tracks/${trackId}/trim/${action}`, { method: "POST", body, signal },
+  ),
+  listCachedTrims: (offset: number, signal: AbortSignal) =>
+    request<{ entries: CachedAudioTrim[]; has_more: boolean }>(`/api/admin/cache/trims?offset=${offset}`, { signal }),
   removePlaylistTrack: (playlistId: number, trackId: number) =>
     request<void>(`/api/playlists/${playlistId}/tracks/${trackId}`, { method: "DELETE" }),
   reorderPlaylistTracks: (playlistId: number, trackIds: number[]) =>

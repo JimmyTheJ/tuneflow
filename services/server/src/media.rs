@@ -2,7 +2,7 @@ use crate::{
     Params, Shared, auth,
     db::{self, id, text},
     error::{ApiError, Result},
-    jellyfin, normalization,
+    jellyfin, normalization, trims,
 };
 use axum::{
     body::Body,
@@ -12,10 +12,13 @@ use axum::{
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::{
+    path::Path,
     sync::atomic::Ordering,
     time::{Duration, Instant},
 };
 use tokio::{io::AsyncWriteExt, process::Command};
+
+const MAX_CACHE_BYTES: u64 = 128 * 1024 * 1024;
 
 pub fn youtube_id(v: &str) -> bool {
     v.len() == 11
@@ -186,24 +189,11 @@ pub async fn stream_info(s: &Shared, u: &Value, vid: &str) -> Result<Value> {
         )
         .await?;
         (crate::library::track_from_row(s, u, &row)?, Some(row))
-    } else if let Some(entry) = db::optional(
-        &s.db,
-        "SELECT * FROM audio_cache_entries WHERE video_id=?",
-        vec![json!(vid)],
-    )
-    .await?
-    {
-        if tokio::fs::try_exists(text(&entry, "file_path"))
-            .await
-            .unwrap_or(false)
-        {
-            (
-                json!({"video_id":vid,"title":entry["title"],"artist":entry["artist"],"duration_sec":entry["duration_sec"],"thumbnail_url":entry["thumbnail_url"],"mime_type":entry["mime_type"],"source":"youtube"}),
-                Some(entry),
-            )
-        } else {
-            (resolve(s, vid, false).await?, None)
-        }
+    } else if let Some(entry) = cached_original(s, vid).await? {
+        (
+            json!({"video_id":vid,"title":entry["title"],"artist":entry["artist"],"duration_sec":entry["duration_sec"],"thumbnail_url":entry["thumbnail_url"],"mime_type":entry["mime_type"],"source":"youtube"}),
+            Some(entry),
+        )
     } else {
         (resolve(s, vid, false).await?, None)
     };
@@ -214,10 +204,32 @@ pub async fn stream_info(s: &Shared, u: &Value, vid: &str) -> Result<Value> {
         t["normalization_gain_db"] = json!(gain);
     }
     let ticket = auth::token(s, id(u), Some(vid.into()))?;
-    t["audio_url"] = json!(format!("/api/music/audio/{vid}?token={ticket}"));
+    let edited = if youtube_id(vid) {
+        trims::cached(s, vid).await?
+    } else {
+        None
+    };
+    let version = edited
+        .as_ref()
+        .map_or("original", |row| text(row, "revision"));
+    t["audio_url"] = json!(format!(
+        "/api/music/audio/{vid}?token={ticket}&version={version}"
+    ));
+    if youtube_id(vid) {
+        t["original_audio_url"] = json!(format!(
+            "/api/music/audio/{vid}?token={ticket}&version=original"
+        ));
+        t["audio_version"] = json!(version);
+    }
+    if let Some(edit) = &edited {
+        t["mime_type"] = json!("audio/mp4");
+        t["duration_sec"] = json!(trims::seconds(
+            edit["end_cs"].as_i64().unwrap_or(0) - edit["start_cs"].as_i64().unwrap_or(0)
+        ));
+    }
     t["playable_video_id"] = json!(vid);
-    t["has_video"] = json!(!vid.starts_with("jf_"));
-    if !vid.starts_with("jf_") {
+    t["has_video"] = json!(youtube_id(vid) && version == "original");
+    if t["has_video"] == true {
         t["video_url"] = json!(format!("/api/music/video/{vid}?token={ticket}"));
     }
     t.as_object_mut().unwrap().remove("upstream_url");
@@ -280,6 +292,22 @@ pub async fn serve(
         vec![json!(vid)],
     )
     .await?;
+    let v = q.get("version").map(String::as_str);
+    if !video && v != Some("original") {
+        if let Some(edit) = trims::cached(s, vid).await?
+            && v.is_none_or(|v| v == text(&edit, "revision"))
+            && let Some(original) = &entry
+        {
+            auth::enforce(s, u, Some(original), false).await?;
+            return serve_file(text(&edit, "file_path"), "audio/mp4", h, method).await;
+        }
+        if v.is_some() {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "The saved trim changed. Reload the recording.".into(),
+            ));
+        }
+    }
     if !video
         && let Some(e) = entry
         && tokio::fs::try_exists(text(&e, "file_path"))
@@ -287,34 +315,56 @@ pub async fn serve(
             .unwrap_or(false)
     {
         auth::enforce(s, u, Some(&e), false).await?;
-        let req = Request::builder()
-            .method(method)
-            .uri("/")
-            .body(Body::empty())
-            .unwrap();
-        let (mut parts, body) = req.into_parts();
-        parts.headers = h.clone();
-        let req = Request::from_parts(parts, body);
-        let r = tower_http::services::ServeFile::new(text(&e, "file_path"))
-            .try_call(req)
-            .await
-            .map_err(|_| ApiError::upstream("Cannot read cached track"))?;
-        let mut r = r.map(Body::new).into_response();
-        if let Ok(mime) = text(&e, "mime_type").parse() {
-            r.headers_mut().insert("content-type", mime);
-        }
-        return Ok(r);
+        return serve_file(text(&e, "file_path"), text(&e, "mime_type"), h, method).await;
     }
+    let (t, response) = open_youtube(s, u, vid, video, h, &method).await?;
+    let settings = db::one(&s.db, "SELECT * FROM system_settings WHERE id=1", vec![]).await?;
+    let cache = !video
+        && method != Method::HEAD
+        && settings["cache_enabled"] == true
+        && settings["cache_retention_days"] != 0;
+    proxy(s, response, Some(t), cache).await
+}
+
+async fn serve_file(path: &str, mime: &str, h: &HeaderMap, method: Method) -> Result<Response> {
+    let mut req = Request::builder()
+        .method(method)
+        .uri("/")
+        .body(Body::empty())
+        .unwrap();
+    *req.headers_mut() = h.clone();
+    let r = tower_http::services::ServeFile::new(path)
+        .try_call(req)
+        .await
+        .map_err(|_| ApiError::upstream("Cannot read cached track"))?;
+    let mut r = r.map(Body::new).into_response();
+    if let Ok(mime) = mime.parse() {
+        r.headers_mut().insert("content-type", mime);
+    }
+    r.headers_mut()
+        .insert("cache-control", "private, no-store".parse().unwrap());
+    Ok(r)
+}
+
+async fn open_youtube(
+    s: &Shared,
+    u: &Value,
+    vid: &str,
+    video: bool,
+    h: &HeaderMap,
+    method: &Method,
+) -> Result<(Value, reqwest::Response)> {
     let mut t = resolve(s, vid, video).await?;
     auth::enforce(s, u, Some(&t), false).await?;
-    let mut response = youtube_request(s, &t, h, &method).send().await?;
+    let mut response = youtube_request(s, &t, h, method).send().await?;
     if matches!(response.status().as_u16(), 400 | 401 | 403 | 404 | 410) {
         s.streams
             .invalidate(&format!("{}:{vid}", if video { "video" } else { "audio" }))
             .await;
         // A signed CDN URL can expire while the player is waiting. Resolve once more.
         t = resolve(s, vid, video).await?;
-        response = youtube_request(s, &t, h, &method).send().await?;
+        auth::enforce(s, u, Some(&t), false).await?;
+        response = youtube_request(s, &t, h, method).send().await?;
     }
     if !response.status().is_success() && response.status().as_u16() != 416 {
         let status = response.status().as_u16();
@@ -332,13 +382,101 @@ pub async fn serve(
             _ => format!("YouTube media server returned HTTP {status}"),
         }));
     }
-    let settings = db::one(&s.db, "SELECT * FROM system_settings WHERE id=1", vec![]).await?;
-    let cache = !video
-        && method != Method::HEAD
-        && settings["cache_enabled"] == true
-        && settings["cache_retention_days"] != 0;
-    let _ = q;
-    proxy(s, response, Some(t), cache).await
+    if let Some(mime) = response
+        .headers()
+        .get("content-type")
+        .and_then(|h| h.to_str().ok())
+    {
+        t["mime_type"] = json!(mime);
+    }
+    Ok((t, response))
+}
+
+pub(crate) async fn cached_original(s: &Shared, vid: &str) -> Result<Option<Value>> {
+    let entry = db::optional(
+        &s.db,
+        "SELECT * FROM audio_cache_entries WHERE video_id=?",
+        vec![json!(vid)],
+    )
+    .await?;
+    if let Some(row) = &entry
+        && tokio::fs::try_exists(text(row, "file_path"))
+            .await
+            .unwrap_or(false)
+    {
+        return Ok(entry);
+    }
+    Ok(None)
+}
+
+pub(crate) async fn cache_original(s: &Shared, u: &Value, vid: &str) -> Result<Value> {
+    if let Some(row) = cached_original(s, vid).await? {
+        auth::enforce(s, u, Some(&row), false).await?;
+        return Ok(row);
+    }
+    let (track, response) = open_youtube(s, u, vid, false, &HeaderMap::new(), &Method::GET).await?;
+    if response.status() != StatusCode::OK {
+        return Err(ApiError::upstream(
+            "Could not download the complete original recording",
+        ));
+    }
+    let dir = s.config.data_dir.join("audio_cache");
+    tokio::fs::create_dir_all(&dir).await?;
+    let temp = tempfile::NamedTempFile::new_in(&dir)?;
+    let mut file = tokio::fs::File::create(temp.path()).await?;
+    let expected = response.content_length();
+    let mut stream = response.bytes_stream();
+    let mut bytes = 0;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        bytes += chunk.len() as u64;
+        if bytes > MAX_CACHE_BYTES {
+            return Err(ApiError::bad(
+                "The original exceeds the 128 MiB audio cache limit",
+            ));
+        }
+        file.write_all(&chunk).await?;
+    }
+    if bytes == 0 || expected.is_some_and(|expected| bytes != expected) {
+        return Err(ApiError::upstream(
+            "Could not download the complete original recording",
+        ));
+    }
+    file.flush().await?;
+    drop(file);
+    commit_original(s, &track, temp.path(), bytes, Some(id(u))).await?;
+    cached_original(s, vid).await?.ok_or_else(ApiError::missing)
+}
+
+async fn commit_original(
+    s: &Shared,
+    track: &Value,
+    temp: &Path,
+    bytes: u64,
+    user: Option<i64>,
+) -> Result<()> {
+    let vid = text(track, "video_id");
+    let _guard = s.audio_cache_gate.lock().await;
+    if cached_original(s, vid).await?.is_some() {
+        return Ok(());
+    }
+    let path = s
+        .config
+        .data_dir
+        .join("audio_cache")
+        .join(format!("{vid}.media"));
+    tokio::fs::rename(temp, &path).await?;
+    let result = db::exec(&s.db,
+        "INSERT INTO audio_cache_entries(video_id,file_path,file_size_bytes,mime_type,title,artist,thumbnail_url,duration_sec,cached_by_user_id)
+         VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(video_id) DO UPDATE SET file_path=excluded.file_path,
+         file_size_bytes=excluded.file_size_bytes,mime_type=excluded.mime_type",
+        vec![json!(vid),json!(path.to_string_lossy()),json!(bytes),track["mime_type"].clone(),track["title"].clone(),
+             track["artist"].clone(),track["thumbnail_url"].clone(),track["duration_sec"].clone(),json!(user)]).await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    result?;
+    Ok(())
 }
 fn youtube_request(
     s: &Shared,
@@ -411,14 +549,7 @@ async fn proxy(
     if !cache || !(status.as_u16() == 200 || status.as_u16() == 206 && full_range) {
         return Ok(response.body(Body::from_stream(up.bytes_stream())).unwrap());
     }
-    let mut t = track.unwrap();
-    if let Some(mime) = up
-        .headers()
-        .get("content-type")
-        .and_then(|h| h.to_str().ok())
-    {
-        t["mime_type"] = json!(mime);
-    }
+    let t = track.unwrap();
     let s = s.clone();
     let (send, recv) =
         tokio::sync::mpsc::channel::<std::result::Result<axum::body::Bytes, std::io::Error>>(4);
@@ -426,7 +557,6 @@ async fn proxy(
         let dir = s.config.data_dir.join("audio_cache");
         let _ = tokio::fs::create_dir_all(&dir).await;
         let tmp = dir.join(format!("{}.part", uuid::Uuid::new_v4()));
-        let final_path = dir.join(format!("{}.media", text(&t, "video_id")));
         let mut file = tokio::fs::File::create(&tmp).await.ok();
         let mut bytes = 0u64;
         let mut complete = true;
@@ -435,7 +565,7 @@ async fn proxy(
             match chunk {
                 Ok(chunk) => {
                     bytes += chunk.len() as u64;
-                    if bytes <= 128 * 1024 * 1024 {
+                    if bytes <= MAX_CACHE_BYTES {
                         if let Some(f) = file.as_mut()
                             && f.write_all(&chunk).await.is_err()
                         {
@@ -464,11 +594,9 @@ async fn proxy(
             && bytes > 0
         {
             drop(f);
-            if tokio::fs::rename(&tmp, &final_path).await.is_ok()
-                && db::exec(&s.db,"INSERT INTO audio_cache_entries(video_id,file_path,file_size_bytes,mime_type,title,artist,thumbnail_url,duration_sec,has_video) VALUES(?,?,?,?,?,?,?,?,0) ON CONFLICT(video_id) DO UPDATE SET file_path=excluded.file_path,file_size_bytes=excluded.file_size_bytes,mime_type=excluded.mime_type",vec![t["video_id"].clone(),json!(final_path.to_string_lossy()),json!(bytes),t["mime_type"].clone(),t["title"].clone(),t["artist"].clone(),t["thumbnail_url"].clone(),t["duration_sec"].clone()]).await.is_ok()
-            {
-                // Close the playback body before looking for work for the analyzer.
-                drop(send);
+            // End playback before waiting behind a trim edit or cache cleanup.
+            drop(send);
+            if commit_original(&s, &t, &tmp, bytes, None).await.is_ok() {
                 normalization::cache_completed(&s, text(&t, "video_id")).await;
             }
         }
