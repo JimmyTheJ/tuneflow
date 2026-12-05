@@ -1019,7 +1019,7 @@ async fn saved_trim_is_default_keeps_original_and_can_be_restored() {
             "-f",
             "lavfi",
             "-i",
-            "sine=frequency=440:duration=3.14",
+            "sine=frequency=220:duration=0.25[a];sine=frequency=880:duration=1.87[b];sine=frequency=220:duration=1.02[c];[a][b][c]concat=n=3:v=0:a=1",
             "-f",
             "wav",
         ])
@@ -1142,6 +1142,31 @@ async fn saved_trim_is_default_keeps_original_and_can_be_restored() {
         .parse()
         .unwrap();
     assert!((length - 1.87).abs() < 0.03, "trim length was {length}");
+    let decoded = tokio::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&trim_file)
+        .args(["-ar", "8000", "-f", "s16le", "pipe:1"])
+        .output()
+        .await
+        .unwrap();
+    assert!(decoded.status.success());
+    let samples: Vec<i16> = decoded
+        .stdout
+        .chunks_exact(2)
+        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    // The original's 220 Hz intro and tail must be absent from the exported 880 Hz section.
+    for (edge, range) in [("start", 0..160), ("end", 14_800..14_960)] {
+        let window = samples.get(range).expect("trim should cover both edges");
+        let crossings = window
+            .windows(2)
+            .filter(|pair| pair[0] <= 0 && pair[1] > 0)
+            .count();
+        assert!(
+            (16..=19).contains(&crossings),
+            "{edge} had {crossings} rising zero crossings"
+        );
+    }
     let range = audio_get(
         stream["audio_url"].as_str().unwrap(),
         false,

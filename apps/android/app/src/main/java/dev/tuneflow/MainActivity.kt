@@ -27,6 +27,7 @@ import android.window.OnBackInvokedDispatcher
 import android.widget.*
 import androidx.media3.common.*
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import androidx.media3.session.SessionCommand
@@ -50,6 +51,7 @@ class MainActivity : Activity() {
     private var activeAccount: DeviceAccount? = null
     private var pendingAccountAdd: AccountAuthenticatorResponse? = null
     private var authDialog: AlertDialog? = null
+    private var trimPreview: ExoPlayer? = null
     private var requestedNotifications = false
     private var controller: MediaController? = null
     private var controllerFuture: com.google.common.util.concurrent.ListenableFuture<MediaController>? = null
@@ -139,6 +141,7 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         resumed = false
+        trimPreview?.pause()
         super.onPause()
     }
 
@@ -1682,34 +1685,21 @@ class MainActivity : Activity() {
     }
 
     private fun trimPlaylistTrack(track: Track) {
-        val form = box()
+        val form = box().apply { isFocusableInTouchMode = true }
         val scroll = ScrollView(this).apply { addView(form) }
+        form.requestFocus()
         val dialog = showAuthDialog(AlertDialog.Builder(this)
             .setTitle("Trim recording").setView(scroll).setNegativeButton("Close", null))
-        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN or WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        // AlertDialog sees no text editors when it first shows the loading state.
+        dialog.window?.clearFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM)
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN or WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
 
         var request: Job? = null
-        var preview: android.media.MediaPlayer? = null
-        var previewLimit: Int? = null
-        val finishPreview = object : Runnable {
-            override fun run() {
-                val player = preview ?: return
-                val limit = previewLimit ?: return
-                if (!player.isPlaying) return
-                if (player.currentPosition >= limit) {
-                    preview = null
-                    player.release()
-                } else tick.postDelayed(this, 20)
-            }
-        }
-        fun stopPreview() {
-            tick.removeCallbacks(finishPreview)
-            preview?.release()
-            preview = null
-        }
+        var preview: TrimPreviewPlayer? = null
         dialog.setOnDismissListener {
             request?.cancel()
-            stopPreview()
+            preview?.release()
+            if (trimPreview === preview?.player) trimPreview = null
             if (authDialog === dialog) authDialog = null
         }
 
@@ -1738,8 +1728,9 @@ class MainActivity : Activity() {
                 val slider = SeekBar(this).apply { max = duration; progress = value; contentDescription = "$name time slider" }
                 controls.addView(slider, LinearLayout.LayoutParams(0, dp(48), 1f))
                 val number = EditText(this).apply {
-                    setSingleLine(true)
                     inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+                    setSingleLine(true)
+                    setSelectAllOnFocus(true)
                     contentDescription = "$name time in seconds"
                     setText(trimSeconds(value))
                 }
@@ -1752,45 +1743,25 @@ class MainActivity : Activity() {
             val status = text(feedback, 14f, secondary)
             form.addView(status)
 
-            fun playPreview(path: String, from: Int = 0, until: Int? = null) {
-                stopPreview()
-                controller?.pause()
-                previewLimit = until?.times(10)
-                val player = android.media.MediaPlayer()
-                preview = player
-                try {
-                    player.setDataSource(accountServer + path)
-                    fun begin() { player.start(); if (previewLimit != null) tick.post(finishPreview) }
-                    player.setOnPreparedListener {
-                        if (from == 0) begin() else player.seekTo(from * 10L, android.media.MediaPlayer.SEEK_CLOSEST)
-                    }
-                    player.setOnSeekCompleteListener { begin() }
-                    player.setOnCompletionListener { stopPreview() }
-                    player.setOnErrorListener { _, _, _ ->
-                        stopPreview()
-                        status.text = "Could not play the preview"
-                        true
-                    }
-                    player.prepareAsync()
-                } catch (e: Exception) {
-                    stopPreview()
-                    status.text = e.message ?: "Could not play the preview"
-                }
-            }
-
             val originalUrl = editor.getString("original_audio_url")
-            val playOriginal = action("Play original", form) { playPreview(originalUrl) }
+            preview?.release()
+            val miniPlayer = TrimPreviewPlayer(this, beforePlay = { controller?.pause() })
+            preview = miniPlayer
+            trimPreview = miniPlayer.player
+            val playOriginal = action("Play original", form) {
+                miniPlayer.play("Original recording", accountServer + originalUrl)
+            }
             val playSelection = action("Preview selection", form) {
                 val from = trimCentiseconds(start.text.toString())
                 val finish = trimCentiseconds(end.text.toString())
                 if (from != null && finish != null && from in 0 until finish && finish <= duration) {
-                    playPreview(originalUrl, from, finish)
+                    miniPlayer.play("Selected range", accountServer + originalUrl, from * 10L, finish * 10L)
                 }
             }
-            val playSaved = editor.optString("trim_audio_url").takeIf(String::isNotBlank)?.let { url ->
-                action("Play saved trim", form) { playPreview(url) }
+            val playSaved = editor.optString("trim_audio_url").takeUnless { it.isBlank() || it == "null" }?.let { url ->
+                action("Play saved trim", form) { miniPlayer.play("Saved trim", accountServer + url) }
             }
-            action("Stop preview", form) { stopPreview() }
+            form.addView(miniPlayer)
 
             val save = action("Save trim", form) {}
             val reset = if (trim != null) action("Restore original", form) {} else null
@@ -1798,6 +1769,7 @@ class MainActivity : Activity() {
             fun sync() {
                 val from = trimCentiseconds(start.text.toString())
                 val until = trimCentiseconds(end.text.toString())
+                miniPlayer.updateSelection(from?.times(10L), until?.times(10L))
                 if (from != null) startSlider.progress = from.coerceIn(0, duration)
                 if (until != null) endSlider.progress = until.coerceIn(0, duration)
                 val valid = from != null && until != null && from >= 0 && from < until && until <= duration
@@ -1827,7 +1799,7 @@ class MainActivity : Activity() {
             bind(end, endSlider) { it.coerceAtLeast(((trimCentiseconds(start.text.toString()) ?: 0).coerceIn(0, duration - 1)) + 1) }
 
             fun submit(action: String) {
-                stopPreview()
+                miniPlayer.stop()
                 saving = true
                 val buttons = listOf(start, end, startSlider, endSlider, playOriginal, playSelection, playSaved, save, reset)
                 buttons.forEach { it?.isEnabled = false }

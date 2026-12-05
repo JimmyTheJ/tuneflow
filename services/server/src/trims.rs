@@ -83,6 +83,12 @@ async fn duration(path: &Path) -> Result<i64> {
 }
 
 async fn render(input: &Path, start: i64, end: i64, output: &Path) -> Result<()> {
+    // Cut decoded audio on the original timeline, then start the exported timestamps at zero.
+    let filter = format!(
+        "asetpts=PTS-STARTPTS,atrim=start={:.2}:end={:.2},asetpts=PTS-STARTPTS",
+        seconds(start),
+        seconds(end)
+    );
     let result = tokio::time::timeout(
         Duration::from_secs(22),
         Command::new("ffmpeg")
@@ -99,16 +105,14 @@ async fn render(input: &Path, start: i64, end: i64, output: &Path) -> Result<()>
                 "file",
                 "-format_whitelist",
                 FORMATS,
-                "-ss",
-                &format!("{:.2}", seconds(start)),
                 "-i",
             ])
             .arg(input)
             .args([
-                "-t",
-                &format!("{:.2}", seconds(end - start)),
                 "-map",
                 "0:a:0",
+                "-af",
+                &filter,
                 "-map_metadata",
                 "-1",
                 "-c:a",
