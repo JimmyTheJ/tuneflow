@@ -414,38 +414,158 @@ pub(crate) async fn cache_original(s: &Shared, u: &Value, vid: &str) -> Result<V
         auth::enforce(s, u, Some(&row), false).await?;
         return Ok(row);
     }
-    let (track, response) = open_youtube(s, u, vid, false, &HeaderMap::new(), &Method::GET).await?;
-    if response.status() != StatusCode::OK {
-        return Err(ApiError::upstream(
-            "Could not download the complete original recording",
-        ));
-    }
+    let mut headers = HeaderMap::new();
+    headers.insert("range", axum::http::HeaderValue::from_static("bytes=0-"));
+    let (track, mut response) = open_youtube(s, u, vid, false, &headers, &Method::GET).await?;
     let dir = s.config.data_dir.join("audio_cache");
     tokio::fs::create_dir_all(&dir).await?;
     let temp = tempfile::NamedTempFile::new_in(&dir)?;
     let mut file = tokio::fs::File::create(temp.path()).await?;
-    let expected = response.content_length();
-    let mut stream = response.bytes_stream();
     let mut bytes = 0;
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        bytes += chunk.len() as u64;
-        if bytes > MAX_CACHE_BYTES {
+    let mut total_bytes = None;
+    let incomplete = || ApiError::upstream("Could not download the complete original recording");
+    loop {
+        let bounds =
+            original_download_bounds(&response, bytes, total_bytes).ok_or_else(incomplete)?;
+        total_bytes = bounds.total;
+        if total_bytes.is_some_and(|total| total > MAX_CACHE_BYTES) {
             return Err(ApiError::bad(
                 "The original exceeds the 128 MiB audio cache limit",
             ));
         }
-        file.write_all(&chunk).await?;
-    }
-    if bytes == 0 || expected.is_some_and(|expected| bytes != expected) {
-        return Err(ApiError::upstream(
-            "Could not download the complete original recording",
-        ));
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            bytes += chunk.len() as u64;
+            if bytes > MAX_CACHE_BYTES {
+                return Err(ApiError::bad(
+                    "The original exceeds the 128 MiB audio cache limit",
+                ));
+            }
+            if bounds.end.is_some_and(|end| bytes > end) {
+                return Err(incomplete());
+            }
+            file.write_all(&chunk).await?;
+        }
+        if bytes == 0 || bounds.end.is_some_and(|end| bytes != end) {
+            return Err(incomplete());
+        }
+        if total_bytes.is_none_or(|total| bytes == total) {
+            break;
+        }
+
+        // Continue against the same resolved source so pieces use the same audio format.
+        response = youtube_request(s, &track, &HeaderMap::new(), &Method::GET)
+            .header("range", format!("bytes={bytes}-"))
+            .send()
+            .await?;
     }
     file.flush().await?;
     drop(file);
     commit_original(s, &track, temp.path(), bytes, Some(id(u))).await?;
     cached_original(s, vid).await?.ok_or_else(ApiError::missing)
+}
+
+struct DownloadBounds {
+    end: Option<u64>,
+    total: Option<u64>,
+}
+
+fn original_download_bounds(
+    response: &reqwest::Response,
+    offset: u64,
+    known_total: Option<u64>,
+) -> Option<DownloadBounds> {
+    match response.status() {
+        StatusCode::OK if offset == 0 => {
+            let length = response.content_length();
+            Some(DownloadBounds {
+                end: length,
+                total: length,
+            })
+        }
+        StatusCode::PARTIAL_CONTENT => {
+            let (start, end, total) = content_range(response.headers())?;
+            if start != offset || known_total.is_some_and(|known| known != total) {
+                return None;
+            }
+            Some(DownloadBounds {
+                end: Some(end),
+                total: Some(total),
+            })
+        }
+        _ => None,
+    }
+}
+
+// Return the exclusive end so callers can compare it directly with bytes written.
+fn content_range(headers: &HeaderMap) -> Option<(u64, u64, u64)> {
+    let (range, total) = headers
+        .get("content-range")?
+        .to_str()
+        .ok()?
+        .strip_prefix("bytes ")?
+        .split_once('/')?;
+    let (start, last) = range.split_once('-')?;
+    let start = start.parse().ok()?;
+    let end = last.parse::<u64>().ok()?.checked_add(1)?;
+    let total = total.parse().ok()?;
+    (start < end && end <= total).then_some((start, end, total))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn original_download_requires_contiguous_ranges_of_the_same_size() {
+        let partial = |range: &str| {
+            reqwest::Response::from(
+                axum::http::Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header("content-range", range)
+                    .body("")
+                    .unwrap(),
+            )
+        };
+        let first = original_download_bounds(&partial("bytes 0-3/10"), 0, None).unwrap();
+        assert_eq!(first.end, Some(4));
+        assert_eq!(first.total, Some(10));
+
+        let last = original_download_bounds(&partial("bytes 4-9/10"), 4, first.total).unwrap();
+        assert_eq!(last.end, last.total);
+
+        let whole = original_download_bounds(&partial("bytes 0-9/10"), 0, None).unwrap();
+        assert_eq!(whole.end, Some(10));
+        assert_eq!(whole.end, whole.total);
+
+        for invalid in [
+            "bytes 5-9/10",
+            "bytes 3-9/10",
+            "bytes 4-8/9",
+            "bytes 4-10/10",
+            "bytes 4-9/*",
+        ] {
+            assert!(
+                original_download_bounds(&partial(invalid), 4, first.total).is_none(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn original_download_accepts_a_full_response_to_the_first_request() {
+        let response = reqwest::Response::from(
+            axum::http::Response::builder()
+                .status(StatusCode::OK)
+                .body("audio")
+                .unwrap(),
+        );
+        let bounds = original_download_bounds(&response, 0, None).unwrap();
+        assert_eq!(bounds.end, Some(5));
+        assert_eq!(bounds.total, Some(5));
+        assert!(original_download_bounds(&response, 4, Some(10)).is_none());
+    }
 }
 
 async fn commit_original(
@@ -534,18 +654,8 @@ async fn proxy(
             response = response.header(name, v);
         }
     }
-    let full_range = up
-        .headers()
-        .get("content-range")
-        .and_then(|h| h.to_str().ok())
-        .and_then(|value| value.strip_prefix("bytes 0-"))
-        .and_then(|value| value.split_once('/'))
-        .is_some_and(|(end, total)| {
-            end.parse::<u64>()
-                .ok()
-                .zip(total.parse::<u64>().ok())
-                .is_some_and(|(end, total)| end.checked_add(1) == Some(total))
-        });
+    let full_range =
+        content_range(up.headers()).is_some_and(|(start, end, total)| start == 0 && end == total);
     if !cache || !(status.as_u16() == 200 || status.as_u16() == 206 && full_range) {
         return Ok(response.body(Body::from_stream(up.bytes_stream())).unwrap());
     }
