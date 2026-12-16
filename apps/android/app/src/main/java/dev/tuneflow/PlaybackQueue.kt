@@ -40,6 +40,17 @@ object PlaybackQueue {
         player.setMediaItems(listOf(selected) + remaining, 0, 0)
         player.prepare(); player.play()
     }
+    fun shuffleUpcoming(player: Player) {
+        player.shuffleModeEnabled = false
+        val start = manualEnd(player)
+        val end = player.mediaItemCount
+        if (end - start < 2) return
+        val upcoming = (start until end).map(player::getMediaItemAt)
+        val shuffled = upcoming.shuffled()
+        if (upcoming.indices.any { upcoming[it] !== shuffled[it] }) {
+            player.replaceMediaItems(start, end, shuffled)
+        }
+    }
     fun consumePlayed(player: Player) {
         val count = player.currentMediaItemIndex
         if (count <= 0) return

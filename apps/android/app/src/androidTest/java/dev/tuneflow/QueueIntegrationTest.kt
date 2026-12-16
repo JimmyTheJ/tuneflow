@@ -1,11 +1,14 @@
 package dev.tuneflow
 
 import android.content.ComponentName
+import android.os.Bundle
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaController
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionResult
 import androidx.media3.session.SessionToken
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -52,6 +55,7 @@ class QueueIntegrationTest {
             fail("$message: $detail")
         }
         fun ids() = (0 until player.mediaItemCount).map { player.getMediaItemAt(it).mediaId.removePrefix("jf_") }
+        fun entries() = (0 until player.mediaItemCount).map { PlaybackQueue.entry(player.getMediaItemAt(it)) }
         try {
             // An uncached first recording may fail, but Play All must still install its context.
             lateinit var selection: com.google.common.util.concurrent.ListenableFuture<androidx.media3.session.SessionResult>
@@ -76,6 +80,33 @@ class QueueIntegrationTest {
                 player.seekToNextMediaItem(); player.prepare(); player.play()
             }
             waitFor("The remaining playlist should be playable after a failed first recording") { player.isPlaying && player.currentMediaItem?.mediaId == "jf_B" }
+
+            val prefix = listOf(item("current"), item("first request", PlaybackQueue.MANUAL), item("second request", PlaybackQueue.MANUAL))
+            val upcoming = List(30) { item("track ${it % 10}") }
+            val originalOrder = upcoming.map(PlaybackQueue::entry)
+            instrumentation.runOnMainSync {
+                player.setMediaItems(prefix + upcoming, 0, 15_000)
+                player.prepare()
+                player.play()
+            }
+            waitFor("Shuffle fixture should be playing before the first tap") { player.isPlaying && player.currentPosition >= 15_000 }
+            lateinit var shuffleResults: List<com.google.common.util.concurrent.ListenableFuture<SessionResult>>
+            instrumentation.runOnMainSync {
+                shuffleResults = List(8) {
+                    player.sendCustomCommand(SessionCommand(PlaybackService.SHUFFLE_UPCOMING, Bundle.EMPTY), Bundle.EMPTY)
+                }
+            }
+            shuffleResults.forEach { assertEquals(SessionResult.RESULT_SUCCESS, it.get(10, TimeUnit.SECONDS).resultCode) }
+            waitFor("Repeated shuffle should reorder upcoming tracks while audio keeps advancing") {
+                entries().drop(prefix.size) != originalOrder && player.isPlaying && player.currentPosition > 15_500
+            }
+            instrumentation.runOnMainSync {
+                assertEquals(prefix.map(PlaybackQueue::entry), entries().take(prefix.size))
+                assertEquals(originalOrder.sorted(), entries().drop(prefix.size).sorted())
+                player.seekToNextMediaItem()
+            }
+            waitFor("The first manual request should still play next") { player.isPlaying && player.currentMediaItem?.mediaId == "jf_first request" }
+
             instrumentation.runOnMainSync {
                 player.stop(); player.clearMediaItems(); player.repeatMode = Player.REPEAT_MODE_OFF
                 player.setMediaItems(listOf(item("A"), item("B"), item("C")))

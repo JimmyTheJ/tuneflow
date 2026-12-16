@@ -42,6 +42,7 @@ class PlaybackService : MediaSessionService() {
     companion object {
         const val SELECT = "dev.tuneflow.SELECT"
         const val CANCEL_SELECTION = "dev.tuneflow.CANCEL_SELECTION"
+        const val SHUFFLE_UPCOMING = "dev.tuneflow.SHUFFLE_UPCOMING"
         const val REPLACE_PLAYLIST_RECORDING = "dev.tuneflow.REPLACE_PLAYLIST_RECORDING"
         const val RECORDING_SKIPPED = "dev.tuneflow.RECORDING_SKIPPED"
         const val PLAYLIST_RECORDING_FLAGGED = "dev.tuneflow.PLAYLIST_RECORDING_FLAGGED"
@@ -173,6 +174,7 @@ class PlaybackService : MediaSessionService() {
     private var lastNowPlayingMs = 0L
     private val handler = Handler(Looper.getMainLooper())
     private var preparedNext = emptyList<String>()
+    private val prepareUpcomingTask = Runnable { prepareUpcoming() }
     private var normalizationJob: Job? = null
     private var normalizationIds = emptyList<String>()
     private var preparedVolumes = emptyMap<String, Float>()
@@ -290,6 +292,7 @@ class PlaybackService : MediaSessionService() {
                     if (controller.packageName == packageName) {
                         commands.add(SessionCommand(SELECT, Bundle.EMPTY))
                         commands.add(SessionCommand(CANCEL_SELECTION, Bundle.EMPTY))
+                        commands.add(SessionCommand(SHUFFLE_UPCOMING, Bundle.EMPTY))
                         commands.add(SessionCommand(REPLACE_PLAYLIST_RECORDING, Bundle.EMPTY))
                     }
                     return MediaSession.ConnectionResult.AcceptedResultBuilder(session, controller)
@@ -299,6 +302,11 @@ class PlaybackService : MediaSessionService() {
                     command: SessionCommand, args: Bundle): ListenableFuture<SessionResult> = when (command.customAction) {
                     SELECT -> select(args)
                     CANCEL_SELECTION -> { cancelSelection(); Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS)) }
+                    SHUFFLE_UPCOMING -> {
+                        cancelSelection()
+                        PlaybackQueue.shuffleUpcoming(player)
+                        Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                    }
                     REPLACE_PLAYLIST_RECORDING -> Futures.immediateFuture(replacePlaylistRecording(args))
                     else -> super.onCustomCommand(session, controller, command, args)
                 }
@@ -335,14 +343,13 @@ class PlaybackService : MediaSessionService() {
                         PlaybackQueue.lane(item) == PlaybackQueue.MANUAL && player.mediaItemCount == 1) {
                         if (player.repeatMode != Player.REPEAT_MODE_ONE) { player.stop(); player.clearMediaItems() }
                     } else PlaybackQueue.consumePlayed(player)
-                    prepareUpcoming()
                 }
             }
             override fun onTimelineChanged(timeline: Timeline, reason: Int) {
-                handler.post {
-                    prepareUpcoming()
-                    refreshNormalization()
-                }
+                // Wait for rapid queue edits to settle before asking the server to prepare tracks.
+                handler.removeCallbacks(prepareUpcomingTask)
+                handler.postDelayed(prepareUpcomingTask, 350)
+                handler.post { refreshNormalization() }
             }
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_ENDED) handler.post {

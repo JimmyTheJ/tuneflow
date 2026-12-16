@@ -879,13 +879,7 @@ class MainActivity : Activity() {
         }
         options.addView(sheetRepeat, LinearLayout.LayoutParams(0, dp(46), 1f).apply { marginEnd = dp(8) })
         options.addView(pill("Shuffle playlist", R.drawable.ic_shuffle) {
-            p.shuffleModeEnabled = false
-            val start = PlaybackQueue.manualEnd(p)
-            val original = (start until p.mediaItemCount).map { PlaybackQueue.entry(p.getMediaItemAt(it)) }
-            original.shuffled().forEachIndexed { offset, key ->
-                val from = (start until p.mediaItemCount).firstOrNull { PlaybackQueue.entry(p.getMediaItemAt(it)) == key }
-                if (from != null) p.moveMediaItem(from, start + offset)
-            }
+            p.sendCustomCommand(SessionCommand(PlaybackService.SHUFFLE_UPCOMING, Bundle.EMPTY), Bundle.EMPTY)
         }, LinearLayout.LayoutParams(0, dp(46), 1f))
         player.addView(options)
         player.addView(text("Clear upcoming songs", 13f, secondary).apply {
