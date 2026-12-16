@@ -2027,27 +2027,134 @@ class MainActivity : Activity() {
             setOnCheckedChangeListener { _, checked -> session.compactSeeking = checked; progress?.isEnabled = checked }
         })
         label("Open Now Playing to seek by default. Enable this to also seek from the compact player.")
+        jellyfinSettings()
+    }
+    private fun jellyfinSettings() {
         label("Library")
-        val server = input("Jellyfin server URL")
-        val username = input("Jellyfin username")
-        val password = input("Jellyfin password", secret = true)
-        val status = text("Checking connection…", color = secondary); content.addView(status)
-        screenJob = accountScope.launch { try {
-            val r = api.obj("jellyfin/status")
-            status.text = if (r.optBoolean("linked")) "${r.getJSONObject("connection").optString("display_name")} · ${r.optInt("track_count")} tracks\nLast sync: ${r.getJSONObject("connection").optString("synced_at", "Never")}" else "No Jellyfin account linked"
-            if (r.optBoolean("linked")) server.setText(r.getJSONObject("connection").optString("server_url")) else server.setText(r.optString("default_server_url", "").takeUnless { it == "null" } ?: "")
-        } catch (e: CancellationException) { throw e } catch (e: Exception) {
-            status.text = e.message ?: "Could not check Jellyfin connection"
-        } }
-        action("Link Jellyfin and sync") { launchWork {
-            api.call("jellyfin/link", "POST", JSONObject().put("server_url", server.text.toString()).put("username", username.text.toString()).put("password", password.text.toString()))
-            password.setText(""); api.call("jellyfin/sync", "POST"); status.text = "Library sync queued. You can browse while it runs."
-        } }
-        action("Sync library") { launchWork { api.call("jellyfin/sync", "POST"); status.text = "Library sync queued" } }
-        action("Unlink Jellyfin") { AlertDialog.Builder(this).setMessage("Unlink your Jellyfin account and remove its Tuneflow index?").setPositiveButton("Unlink") { _, _ -> launchWork {
-            controller?.stop(); controller?.clearMediaItems(); api.call("jellyfin", "DELETE")
-            if (status.isAttachedToWindow) libraryPlaybackSettings()
-        } }.setNegativeButton("Cancel", null).show() }
+        val form = box(12).apply { background = rounded(Color.rgb(21, 25, 29)) }
+        content.addView(form, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
+        val status = text("Checking Jellyfin connection…", color = secondary)
+        form.addView(status)
+        val server = input("Jellyfin server URL", target = form)
+        val username = input("Jellyfin username", target = form)
+        val password = input("Jellyfin password", secret = true, target = form).apply {
+            isSaveEnabled = false
+        }
+        val feedback = text("", color = secondary).apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        var editing = true
+        var busy = true
+        lateinit var link: Button
+
+        fun updateForm() {
+            for (field in listOf(server, username, password)) field.isEnabled = editing && !busy
+            link.isEnabled = !busy
+            link.text = if (editing) "Link Jellyfin and sync" else "Change Jellyfin connection"
+            password.hint = if (editing) "Jellyfin password" else "••••••••"
+        }
+
+        fun showConnection(result: JSONObject, submittedUsername: String = "") {
+            val connection = result.optJSONObject("connection")
+            editing = connection == null
+            if (connection == null) {
+                server.setText(result.optString("default_server_url", "").takeUnless { it == "null" }.orEmpty())
+                status.text = "No Jellyfin account linked"
+            } else {
+                val name = connection.optString("display_name", "").ifBlank { submittedUsername }
+                val lastSync = connection.optString("synced_at", "").takeUnless { it.isBlank() || it == "null" } ?: "Never"
+                server.setText(connection.optString("server_url"))
+                username.setText(name)
+                password.setText("")
+                status.text = "Jellyfin connected\n${result.optInt("track_count")} tracks · Last sync: $lastSync"
+            }
+            updateForm()
+        }
+
+        fun runConnectionWork(work: suspend () -> Unit) {
+            if (busy) return
+            busy = true
+            updateForm()
+            launchWork {
+                try {
+                    work()
+                } finally {
+                    busy = false
+                    updateForm()
+                }
+            }
+        }
+
+        suspend fun queueSync(linkedMessage: String = "") {
+            feedback.text = linkedMessage + "Queueing library sync…"
+            try {
+                api.call("jellyfin/sync", "POST")
+                feedback.text = linkedMessage + "Library sync queued. You can browse while it runs."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                feedback.text = linkedMessage + "Could not queue library sync. ${e.message.orEmpty()}".trimEnd()
+            }
+        }
+
+        link = action("Link Jellyfin and sync", form) {
+            if (!editing) {
+                editing = true
+                feedback.text = ""
+                updateForm()
+                return@action
+            }
+            val name = username.text.toString().trim()
+            if (name.isEmpty()) {
+                username.error = "Enter your Jellyfin username"
+                return@action
+            }
+            val credentials = JSONObject().put("server_url", server.text.toString())
+                .put("username", name).put("password", password.text.toString())
+            runConnectionWork {
+                feedback.text = "Linking Jellyfin…"
+                val result = try {
+                    api.obj("jellyfin/link", "POST", credentials)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    feedback.text = e.message ?: "Could not link Jellyfin"
+                    return@runConnectionWork
+                }
+                password.windowToken?.let { token ->
+                    (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
+                        .hideSoftInputFromWindow(token, 0)
+                    Toast.makeText(this@MainActivity, "Jellyfin linked successfully", Toast.LENGTH_SHORT).show()
+                }
+                showConnection(result, name)
+                queueSync("Jellyfin linked successfully.\n")
+            }
+        }
+        form.addView(feedback)
+        action("Sync library") { runConnectionWork { queueSync() } }
+        action("Unlink Jellyfin") {
+            if (busy) return@action
+            AlertDialog.Builder(this).setMessage("Unlink your Jellyfin account and remove its Tuneflow index?")
+                .setPositiveButton("Unlink") { _, _ -> runConnectionWork {
+                    controller?.stop()
+                    controller?.clearMediaItems()
+                    api.call("jellyfin", "DELETE")
+                    if (status.isAttachedToWindow) libraryPlaybackSettings()
+                } }.setNegativeButton("Cancel", null).show()
+        }
+        updateForm()
+        screenJob = accountScope.launch {
+            try {
+                showConnection(api.obj("jellyfin/status"))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                status.text = e.message ?: "Could not check Jellyfin connection"
+            } finally {
+                busy = false
+                updateForm()
+            }
+        }
     }
     private fun permission(name: String) = hasPermission(user, name)
     private fun hasPermission(account: JSONObject, name: String) =
