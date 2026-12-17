@@ -1220,3 +1220,110 @@ async fn saved_trim_is_default_keeps_original_and_can_be_restored() {
         file
     );
 }
+
+#[tokio::test]
+async fn family_listening_sessions_share_controls_only_with_joined_household_members() {
+    let (_dir, state, app) = test_app().await;
+    let root = setup(&app).await;
+    let host = household(&app, &root, "family").await;
+    let outsider = household(&app, &root, "other").await;
+    let host_user = request(&app, "GET", "/api/auth/me", &host, json!({}))
+        .await
+        .1;
+    let member_id = db::exec(&state.db, "INSERT INTO users(username,display_name,password_hash,household_id) VALUES('member','Member','unused',?)", vec![host_user["household_id"].clone()]).await.unwrap();
+    let member = tuneflow_server::auth::token(&state, member_id, None).unwrap();
+    let track = json!({"video_id":"abcdefghijk","title":"Track","duration_sec":120});
+    let playback = json!({"current":track,"playing":true,"position_sec":12,"duration_sec":120});
+    let (status, created) = request(
+        &app,
+        "POST",
+        "/api/listening-sessions",
+        &host,
+        playback.clone(),
+    )
+    .await;
+    assert_eq!(status, 200, "{created}");
+    let path = format!(
+        "/api/listening-sessions/{}",
+        created["id"].as_str().unwrap()
+    );
+    let join = format!("{path}/join");
+    let commands = format!("{path}/commands");
+    let heartbeat = format!("{path}/heartbeat");
+    let (_, list) = request(&app, "GET", "/api/listening-sessions", &member, json!({})).await;
+    assert_eq!(list[0]["id"], created["id"]);
+    assert_eq!(
+        request(&app, "GET", "/api/listening-sessions", &outsider, json!({}))
+            .await
+            .1,
+        json!([])
+    );
+    assert_eq!(
+        request(&app, "POST", &join, &outsider, json!({})).await.0,
+        404
+    );
+    assert_eq!(
+        request(&app, "POST", &commands, &member, json!({"action":"next"}))
+            .await
+            .0,
+        403
+    );
+    let (status, joined) = request(&app, "POST", &join, &member, json!({})).await;
+    assert_eq!(status, 200, "{joined}");
+    assert_eq!(joined["members"], json!(["Member"]));
+    assert_eq!(joined["playback"]["position_sec"].as_f64(), Some(12.0));
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            &heartbeat,
+            &member,
+            json!({"playback":playback,"after":0})
+        )
+        .await
+        .0,
+        403
+    );
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            &commands,
+            &member,
+            json!({"action":"play","track":track,"queue":[track]})
+        )
+        .await
+        .0,
+        200
+    );
+    let (status, update) = request(
+        &app,
+        "POST",
+        &heartbeat,
+        &host,
+        json!({"playback":playback,"after":0}),
+    )
+    .await;
+    assert_eq!(status, 200, "{update}");
+    assert_eq!(update["commands"][0]["command"]["action"], "play");
+    let ack = update["commands"][0]["id"].clone();
+    let (_, update) = request(
+        &app,
+        "POST",
+        &heartbeat,
+        &host,
+        json!({"playback":playback,"after":ack}),
+    )
+    .await;
+    assert_eq!(update["commands"], json!([]));
+    assert_eq!(
+        request(&app, "DELETE", &path, &member, json!({})).await.0,
+        200
+    );
+    assert_eq!(request(&app, "GET", &path, &member, json!({})).await.0, 403);
+    assert_eq!(
+        request(&app, "DELETE", &path, &host, json!({})).await.0,
+        200
+    );
+    assert_eq!(request(&app, "GET", &path, &member, json!({})).await.0, 404);
+}

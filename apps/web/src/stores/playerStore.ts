@@ -7,6 +7,7 @@ import {
 } from "@/lib/eqAudioGraph";
 import { getResolvedEqForCurrentTrack, syncEqPlayback } from "@/lib/eqSync";
 import { api } from "@/lib/api";
+import { controlFamilySession, isFamilySessionGuest, isSessionTrack, sessionTrack } from "@/lib/familySessionCommands";
 import { ListeningSession } from "@/lib/listening";
 import {
   clearMediaSession,
@@ -61,6 +62,7 @@ type PlayerState = {
       queueSource?: QueueSource | null;
       resumeSec?: number;
       ordered?: boolean;
+      followSession?: boolean;
     },
   ) => Promise<void>;
   togglePlayback: () => void;
@@ -202,7 +204,7 @@ async function handlePlaybackFailure(
     invalidatePrefetch();
     set({ media: null, isLoading: false, isPlaying: false, error: null });
 
-    if (!current) {
+    if (!current || isFamilySessionGuest()) {
       set({ error: reason, isPlaying: false });
       clearMediaSession();
       return;
@@ -875,6 +877,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   },
 
   toggleShuffle: () => {
+    if (controlFamilySession({ action: "shuffle" })) return;
     const state = get();
     if (state.queue.length <= 1) return;
 
@@ -894,6 +897,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   },
 
   cycleRepeatMode: () => {
+    if (controlFamilySession({ action: "repeat" })) return;
     const next: Record<RepeatMode, RepeatMode> = {
       none: "all",
       all: "one",
@@ -905,6 +909,10 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   },
 
   playTrack: async (track, queue = [], options) => {
+    if (!options?.fromNavigation && controlFamilySession({
+      action: "play", track: sessionTrack(track),
+      queue: queue.filter((item) => !item.blocked_reason && isSessionTrack(item)).map(sessionTrack),
+    })) return;
     if (!options?.fromNavigation && queue.length === 0) {
       const state = get();
       if (state.current && state.queue.length > 0) {
@@ -1009,6 +1017,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
           set,
           get,
           options?.resumeSec ?? 0,
+          !options?.followSession,
         );
       } else {
         if (!resolvedSelection.video) {
@@ -1030,7 +1039,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
         if ((options?.resumeSec ?? 0) > 0) {
           pendingMedia.currentTime = options!.resumeSec!;
         }
-        await pendingMedia.play();
+        if (!options?.followSession) await pendingMedia.play();
         if (!isActiveGeneration(generation)) {
           disposeMedia(pendingMedia);
           return;
@@ -1045,7 +1054,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
         stream,
         streamSelection: resolvedSelection,
         current: { ...track, video_id: playableIdFromStream(stream), thumbnail_url: stream.thumbnail_url || track.thumbnail_url },
-        isPlaying: true,
+        isPlaying: !pendingMedia.paused,
         isLoading: false,
         ...syncProgress(pendingMedia, track),
       });
@@ -1116,6 +1125,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   },
 
   togglePlayback: () => {
+    if (controlFamilySession({ action: "toggle" })) return;
     const { media, isPlaying, current, queue, positionSec } = get();
     if (!media) {
       if (!current) return;
@@ -1130,6 +1140,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   },
 
   seek: (seconds: number) => {
+    if (controlFamilySession({ action: "seek", seconds: Math.max(0, seconds) })) return;
     const { media, durationSec, current } = get();
     if (!media || !current) return;
 
@@ -1141,6 +1152,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   },
 
   onTrackEnded: async () => {
+    if (isFamilySessionGuest()) return;
     if (get().repeatMode === "one") {
       const { media } = get();
       if (!media) return;
@@ -1153,6 +1165,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   },
 
   playPrevious: async () => {
+    if (controlFamilySession({ action: "previous" })) return;
     resetTrackRetryCount();
     const action = resolvePreviousAction(get());
     if (action.type === "restart") {
@@ -1185,6 +1198,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   },
 
   playNext: async (fromAutoAdvance = false) => {
+    if (!fromAutoAdvance && controlFamilySession({ action: "next" })) return;
     if (!fromAutoAdvance) resetTrackRetryCount();
     const action = resolveNextAction(get());
     if (action.type === "repeat-one") {
@@ -1463,6 +1477,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   },
 
   addToQueue: (track: Track) => {
+    if (controlFamilySession({ action: "add", track: sessionTrack(track), next: false })) return;
     const state = get();
     const currentIndex = currentQueueIndex(state);
 

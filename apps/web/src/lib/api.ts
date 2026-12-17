@@ -48,6 +48,7 @@ import type {
   EqProfile,
   EqResolveResult,
 } from "@/types";
+import type { FamilySession, SessionCommand, SessionPlayback, SessionSummary } from "./familySessionCommands";
 import { getAccessToken, getApiUrl } from "./settings";
 import { ApiError, withRetry } from "./retry";
 
@@ -155,6 +156,21 @@ async function* streamArtistEvents(mbid: string): AsyncGenerator<ArtistStreamEve
 }
 
 export const api = {
+  listeningSessions: () => executeRequest<SessionSummary[]>("/api/listening-sessions"),
+  startListeningSession: (playback: SessionPlayback) =>
+    executeRequest<{ id: string }>("/api/listening-sessions", { method: "POST", body: playback }),
+  joinListeningSession: (id: string) =>
+    executeRequest<FamilySession>(`/api/listening-sessions/${id}/join`, { method: "POST" }),
+  leaveListeningSession: (id: string, keepalive = false) =>
+    executeRequest(`/api/listening-sessions/${id}`, { method: "DELETE", keepalive }),
+  listeningSession: (id: string, signal: AbortSignal) =>
+    executeRequest<FamilySession>(`/api/listening-sessions/${id}`, { signal }),
+  listeningSessionHeartbeat: (id: string, playback: SessionPlayback, after: number, signal: AbortSignal) =>
+    executeRequest<FamilySession>(`/api/listening-sessions/${id}/heartbeat`, {
+      method: "POST", body: { playback, after }, signal,
+    }),
+  listeningSessionCommand: (id: string, command: SessionCommand, signal: AbortSignal) =>
+    executeRequest(`/api/listening-sessions/${id}/commands`, { method: "POST", body: command, signal }),
   jellyfinStatus: () => request<{ linked: boolean; track_count: number; default_server_url: string | null; connection: { server_url: string; display_name: string; synced_at: string | null; sync_error: string | null } | null }>("/api/jellyfin/status"),
   linkJellyfin: (server_url: string, username: string, password: string) => request("/api/jellyfin/link", { method: "POST", body: { server_url, username, password } }),
   syncJellyfin: () => request("/api/jellyfin/sync", { method: "POST" }),

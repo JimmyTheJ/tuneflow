@@ -3,6 +3,7 @@ import { BrowserRouter, Navigate, Route, Routes, useParams } from "react-router-
 import { Layout } from "@/components/Layout";
 import { MiniPlayer } from "@/components/MiniPlayer";
 import { api } from "@/lib/api";
+import { useFamilySessionStore } from "@/stores/familySessionStore";
 import { useAuthStore } from "@/stores/authStore";
 import { usePlayerStore } from "@/stores/playerStore";
 import { LoginPage, SetupPage } from "@/pages/AuthPages";
@@ -12,6 +13,7 @@ import { AlbumPage } from "@/pages/AlbumPage";
 import { FamilyPage } from "@/pages/FamilyPage";
 import { HouseholdsPage } from "@/pages/HouseholdsPage";
 import { HomePage } from "@/pages/HomePage";
+import { ListeningSessionsPage } from "@/pages/ListeningSessionsPage";
 import { LibraryPage } from "@/pages/LibraryPage";
 import { LibraryArtistPage, LibraryAlbumPage, LibraryLikedPage } from "@/pages/LibraryDetailPages";
 import { ParentalPage } from "@/pages/ParentalPage";
@@ -72,6 +74,11 @@ function Protected({ children }: { children: React.ReactNode }) {
   return <>{children}</>;
 }
 
+function PlayerRoute() {
+  const guest = useFamilySessionStore((state) => !!state.session && !state.hosting);
+  return guest ? <Navigate to="/listening-sessions" replace /> : <PlayerPage />;
+}
+
 export function App() {
   const hydrate = useAuthStore((s) => s.hydrate);
   const isReady = useAuthStore((s) => s.isReady);
@@ -123,12 +130,13 @@ export function App() {
           <Route path="admin/normalization" element={<AdminNormalizationPage />} />
           <Route path="admin/users/deleted" element={<DeletedUsersPage />} />
           <Route path="admin/playlists/deleted" element={<DeletedPlaylistsPage />} />
+          <Route path="listening-sessions" element={<ListeningSessionsPage />} />
           <Route path="family" element={<FamilyPage />} />
           <Route path="parental" element={<ParentalPage />} />
           <Route path="playlist/:id" element={<PlaylistPage />} />
           <Route path="artist/:id" element={<ArtistPage />} />
           <Route path="album/:id" element={<AlbumPage />} />
-          <Route path="player" element={<PlayerPage />} />
+          <Route path="player" element={<PlayerRoute />} />
         </Route>
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>

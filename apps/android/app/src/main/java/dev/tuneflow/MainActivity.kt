@@ -683,6 +683,7 @@ class MainActivity : Activity() {
             "Library" -> libraryHub()
             "Search" -> libraryOrDiscovery()
             "Settings" -> settings()
+            "Sessions" -> listeningSessionsContent()
             "Playlists" -> playlists()
             "Albums" -> albums()
             "Artists" -> artists()
@@ -705,6 +706,7 @@ class MainActivity : Activity() {
     }
     private fun dashboard() {
         label("Welcome back, ${user.optString("display_name", "music lover")}")
+        action("Listening sessions") { openListeningSessions() }
         val recent = box(0); content.addView(recent)
         val lists = box(0); content.addView(lists)
         screenJob = accountScope.launch {
@@ -764,11 +766,23 @@ class MainActivity : Activity() {
         }
     }
     private fun seekListener() = object : SeekBar.OnSeekBarChangeListener {
-        override fun onProgressChanged(seekBar: SeekBar, value: Int, fromUser: Boolean) { if (fromUser) controller?.let { if (it.duration > 0) it.seekTo(it.duration * value / 1000) } }
+        override fun onProgressChanged(seekBar: SeekBar, value: Int, fromUser: Boolean) {
+            if (fromUser && !FamilyListeningSession.state.value.guest) controller?.let { if (it.duration > 0) it.seekTo(it.duration * value / 1000) }
+        }
         override fun onStartTrackingTouch(seekBar: SeekBar) {}
-        override fun onStopTrackingTouch(seekBar: SeekBar) {}
+        override fun onStopTrackingTouch(seekBar: SeekBar) {
+            val shared = FamilyListeningSession.state.value
+            if (shared.guest) {
+                sessionControl("seek", JSONObject().put("seconds", shared.playback.optDouble("duration_sec", 0.0) * seekBar.progress / 1000))
+            }
+        }
     }
-    private fun togglePlayback() { controller?.let { if (it.playerError != null) it.prepare(); if (it.isPlaying) it.pause() else it.play() } }
+    private fun togglePlayback() {
+        if (FamilyListeningSession.state.value.guest) {
+            sessionControl("toggle")
+            return
+        }
+        controller?.let { if (it.playerError != null) it.prepare(); if (it.isPlaying) it.pause() else it.play() } }
     private fun formatTime(ms: Long) = if (ms <= 0) "0:00" else "${ms / 60000}:${((ms / 1000) % 60).toString().padStart(2, '0')}"
     private fun loadArtwork(view: ImageView?, url: String?) {
         if (view == null) return
@@ -788,12 +802,26 @@ class MainActivity : Activity() {
     }
     private fun updatePlayer() {
         val p = controller ?: return
+        val shared = FamilyListeningSession.state.value
+        if (shared.guest) {
+            val track = shared.playback.optJSONObject("current")
+            playingTitle?.text = if (track == null) "Listening session · Choose a track" else "Session · ${track.optString("title")}"
+            transport?.text = if (shared.playback.optBoolean("playing")) "Ⅱ" else "▶"
+            val duration = shared.playback.optDouble("duration_sec", 0.0)
+            val position = shared.playback.optDouble("position_sec", 0.0)
+            if (progress?.isPressed != true) progress?.progress = if (duration > 0) (position * 1000 / duration).toInt().coerceIn(0, 1000) else 0
+            if (shownArtwork != "session") {
+                shownArtwork = "session"
+                loadArtwork(miniArtwork, "")
+            }
+            return
+        }
         val item = p.currentMediaItem
         playingTitle?.text = when {
             p.playerError != null -> playbackErrorMessage(p.playerError!!)
-            item == null -> "Choose something to play"
+            item == null -> if (shared.hosting) "Session · Choose something to play" else "Choose something to play"
             p.playbackState == Player.STATE_BUFFERING -> "Loading · ${item.mediaMetadata.title}"
-            else -> "${item.mediaMetadata.title} · ${item.mediaMetadata.artist ?: ""}"
+            else -> (if (shared.hosting) "Session · " else "") + "${item.mediaMetadata.title} · ${item.mediaMetadata.artist ?: ""}"
         }
         transport?.text = if (p.isPlaying) "Ⅱ" else "▶"
         sheetTransport?.setImageResource(if (p.isPlaying) R.drawable.ic_pause else R.drawable.ic_play)
@@ -828,6 +856,7 @@ class MainActivity : Activity() {
         if (p.hasNextMediaItem()) p.seekToNextMediaItem() else { p.stop(); p.clearMediaItems() }
     } }
     private fun nowPlaying() {
+        if (FamilyListeningSession.state.value.guest) { openListeningSessions(); return }
         val p = controller ?: return
         if (playerSheet?.isShowing == true) return
         val dialog = android.app.Dialog(this)
@@ -1033,6 +1062,12 @@ class MainActivity : Activity() {
         val selected = tracks.getOrNull(start) ?: return
         if (selected.blocked.isNotEmpty()) { showError(Exception(selected.blocked)); return }
         val playable = tracks.drop(start).filter { it.blocked.isEmpty() }
+        if (FamilyListeningSession.state.value.guest) {
+            sessionControl("play", JSONObject().put("track", selected.sessionJson())
+                .put("queue", JSONArray(playable.map { it.sessionJson() })))
+            Toast.makeText(this, "Sent to listening session", Toast.LENGTH_SHORT).show()
+            return
+        }
         val generation = ++playGeneration
         player.sendCustomCommand(SessionCommand(PlaybackService.CANCEL_SELECTION, Bundle.EMPTY), Bundle.EMPTY)
         val singles = tracks.size == 1 && !ordered
@@ -1120,8 +1155,8 @@ class MainActivity : Activity() {
             })
         }
         if (track.blocked.isEmpty()) {
-            option("Play next") { controller?.let { PlaybackQueue.add(it, item(track), next = true) } }
-            option("Add to your queue") { controller?.let { PlaybackQueue.add(it, item(track)) } }
+            option("Play next") { addToPlaybackQueue(track, true) }
+            option(if (FamilyListeningSession.state.value.guest) "Add to session queue" else "Add to your queue") { addToPlaybackQueue(track, false) }
         }
         option("Info") { trackInfo(track) }
         if (track.canFixMatch) {
@@ -1883,9 +1918,139 @@ class MainActivity : Activity() {
             for (p in api.array("playlists?scope=household").objects()) action(p.optString("name")) { showTracks(p.getString("name"), "playlists/${p.getLong("id")}", p.getLong("id")) }
         } catch (e: CancellationException) { throw e } catch (e: Exception) { showError(e) } }
     }
+    private fun addToPlaybackQueue(track: Track, next: Boolean) {
+        if (FamilyListeningSession.state.value.guest) {
+            sessionControl("add", JSONObject().put("track", track.sessionJson()).put("next", next))
+        } else controller?.let { PlaybackQueue.add(it, item(track), next) }
+    }
+
+    private fun sessionAction(action: String, id: String = "", command: JSONObject? = null) {
+        val player = controller ?: run { showError(Exception("Player is connecting; try again")); return }
+        player.sendCustomCommand(SessionCommand(PlaybackService.FAMILY_SESSION, Bundle.EMPTY), Bundle().apply {
+            putString("action", action)
+            putString("id", id)
+            command?.let { putString("command", it.toString()) }
+        })
+    }
+
+    private fun sessionControl(action: String, command: JSONObject = JSONObject()) {
+        sessionAction("control", command = command.put("action", action))
+    }
+
+    private fun openListeningSessions() {
+        if (tab == "Sessions") return
+        tab = "Sessions"
+        home()
+    }
+
+    private fun listeningSessionsContent() {
+        if (user.isNull("household_id")) {
+            label("Join a household to use listening sessions.")
+            return
+        }
+        val panel = content
+        screenJob = accountScope.launch {
+            var rendered = ""
+            var list = JSONArray()
+            var listError = ""
+            var lastRefresh = 0L
+            while (isActive) {
+                val shared = FamilyListeningSession.state.value
+                val playback = shared.playback
+                val now = SystemClock.elapsedRealtime()
+                if (!shared.active && now - lastRefresh >= 4000) {
+                    lastRefresh = now
+                    try {
+                        list = api.array("listening-sessions")
+                        listError = ""
+                    } catch (e: CancellationException) { throw e }
+                    catch (e: Exception) { listError = e.message.orEmpty() }
+                }
+                val key = listOf(shared.id, shared.hosting, shared.listening, shared.error, shared.audioError, shared.busy,
+                    shared.info.optString("members"), playback.optString("current"), playback.optString("upcoming"),
+                    playback.optBoolean("playing"), playback.optBoolean("loading"), playback.optString("error"),
+                    list.toString(), listError).toString()
+                if (rendered != key) {
+                    rendered = key
+                    panel.removeAllViews()
+                    if (shared.error.isNotBlank()) label(shared.error, panel)
+                    if (shared.active) {
+                        label(if (shared.hosting) "Your session" else "${shared.info.optString("host_name")}’s session", panel)
+                        val members = shared.info.optJSONArray("members") ?: JSONArray()
+                        label(if (members.length() == 0) "Waiting for family members to join." else
+                            "Joined: " + (0 until members.length()).joinToString(", ") { members.getString(it) }, panel)
+                        if (shared.guest) action(if (shared.listening) "Mute this device" else "Listen here", panel) { sessionAction("listen") }
+                        if (shared.audioError.isNotBlank()) label(shared.audioError, panel)
+                        action(if (shared.hosting) "End session" else "Leave session", panel) { sessionAction("leave") }.isEnabled = !shared.busy
+                        label("Now playing", panel)
+                        val current = playback.optJSONObject("current")
+                        if (current == null) label("Choose a track or playlist to start playing.", panel)
+                        else {
+                            panel.addView(text(current.optString("title"), 20f))
+                            label(current.optString("artist").takeUnless { it == "null" }.orEmpty(), panel)
+                            if (playback.optBoolean("loading")) label("Buffering on the host…", panel)
+                            if (!playback.isNull("error")) label(playback.optString("error"), panel)
+                            val row = LinearLayout(this@MainActivity).apply { gravity = Gravity.CENTER }
+                            row.addView(imageButton(R.drawable.ic_previous, "Previous track") { sessionControl("previous") }, LinearLayout.LayoutParams(dp(64), dp(56)))
+                            row.addView(imageButton(if (playback.optBoolean("playing")) R.drawable.ic_pause else R.drawable.ic_play, "Play or pause") { sessionControl("toggle") }, LinearLayout.LayoutParams(dp(64), dp(56)))
+                            row.addView(imageButton(R.drawable.ic_next, "Next track") { sessionControl("next") }, LinearLayout.LayoutParams(dp(64), dp(56)))
+                            panel.addView(row)
+                            val seekRow = LinearLayout(this@MainActivity)
+                            val back = Button(this@MainActivity).apply {
+                                text = "−10s"
+                                setOnClickListener {
+                                    val position = FamilyListeningSession.state.value.targetPositionMs / 1000.0
+                                    sessionControl("seek", JSONObject().put("seconds", (position - 10).coerceAtLeast(0.0)))
+                                }
+                            }
+                            val forward = Button(this@MainActivity).apply {
+                                text = "+10s"
+                                setOnClickListener {
+                                    val currentState = FamilyListeningSession.state.value
+                                    val position = currentState.targetPositionMs / 1000.0
+                                    val duration = currentState.playback.optDouble("duration_sec", 0.0)
+                                    sessionControl("seek", JSONObject().put("seconds", (position + 10).coerceAtMost(if (duration > 0) duration else position + 10)))
+                                }
+                            }
+                            seekRow.addView(back, LinearLayout.LayoutParams(0, dp(48), 1f))
+                            seekRow.addView(forward, LinearLayout.LayoutParams(0, dp(48), 1f))
+                            panel.addView(seekRow)
+                            action("Shuffle", panel) { sessionControl("shuffle") }
+                            action("Change repeat mode", panel) { sessionControl("repeat") }
+                        }
+                        val upcoming = playback.optJSONArray("upcoming") ?: JSONArray()
+                        if (upcoming.length() > 0) label("Up next", panel)
+                        for (i in 0 until upcoming.length()) {
+                            val track = Track.from(upcoming.getJSONObject(i))
+                            action(track.title + if (track.artist.isNotBlank()) " · " + track.artist else "", panel) {
+                                sessionControl("play_at", JSONObject().put("index", i).put("video_id", track.id))
+                            }
+                        }
+                    } else {
+                        label("Start a session or join a family member. Everyone who joins can choose tracks and playlists.", panel)
+                        if (listError.isNotBlank()) label(listError, panel)
+                        val own = (0 until list.length()).any { list.getJSONObject(it).optString("host_id") == activeAccount?.userId }
+                        action("Start a session", panel) { sessionAction("start") }.isEnabled = !shared.busy && !own
+                        label("Join a session", panel)
+                        if (list.length() == 0) label("Nobody in your household is hosting right now.", panel)
+                        for (i in 0 until list.length()) {
+                            val info = list.getJSONObject(i)
+                            if (info.optString("host_id") == activeAccount?.userId) label("Your session on another player", panel)
+                            else action("Join ${info.optString("host_name")}’s session", panel) {
+                                sessionAction("join", info.getString("id"))
+                            }.isEnabled = !shared.busy
+                        }
+                    }
+                }
+                delay(500)
+            }
+        }
+    }
+
     private fun settings() {
         label("Signed in as ${user.optString("display_name")} · ${activeAccount?.household.orEmpty()}")
         action("Switch account") { showAccounts() }
+        action("Listening sessions") { openListeningSessions() }
         val remember = Switch(this).apply {
             text = "Keep YouTube search and results"; setTextColor(Color.WHITE)
             isChecked = searchHistory().rememberResults

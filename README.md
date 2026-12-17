@@ -91,6 +91,16 @@ choose **Reorder tracks** from Playlist options, hold and drag a track's handle,
 then tap **Save**. In Now Playing on Android and web, use **Add to playlist** to
 save the current track to a playlist you manage.
 
+Open **Listening sessions** from Home or Settings on Android, or the web navigation.
+Start a session on the player or speaker you want to use, then family members signed
+in to the same household can join it. Joined members can select songs, start a
+playlist, add tracks to the queue, and control playback. Choose **Listen here** to
+hear the session on an additional device, with playback following the host's position.
+Each listening device uses its own media access, including its own Jellyfin account.
+Network and buffering delays can affect synchronization between devices. The host
+can end the session and other participants can leave independently. Update the Rust
+API and web app together before using this feature with Android.
+
 Partially matched Spotify imports keep their unmatched songs in the track list.
 On Android, open the song's options and choose **Choose playable match**. To fix
 a playing playlist entry, open the **Now playing track options** menu, choose

@@ -40,6 +40,7 @@ internal fun PlaybackException.httpResponseError() = generateSequence<Throwable>
 @UnstableApi
 class PlaybackService : MediaSessionService() {
     companion object {
+        const val FAMILY_SESSION = "dev.tuneflow.FAMILY_SESSION"
         const val SELECT = "dev.tuneflow.SELECT"
         const val CANCEL_SELECTION = "dev.tuneflow.CANCEL_SELECTION"
         const val SHUFFLE_UPCOMING = "dev.tuneflow.SHUFFLE_UPCOMING"
@@ -47,6 +48,7 @@ class PlaybackService : MediaSessionService() {
         const val RECORDING_SKIPPED = "dev.tuneflow.RECORDING_SKIPPED"
         const val PLAYLIST_RECORDING_FLAGGED = "dev.tuneflow.PLAYLIST_RECORDING_FLAGGED"
     }
+    private var familyListening: FamilyListeningSession? = null
     private var stagingPlayer: ExoPlayer? = null
     private var pendingSelection: SettableFuture<SessionResult>? = null
     private var selectionTimeout: Runnable? = null
@@ -280,6 +282,7 @@ class PlaybackService : MediaSessionService() {
             .setMediaSourceFactory(sources)
             .setLoadControl(DefaultLoadControl.Builder().setBufferDurationsMs(15000, 60000, 1000, 2000).build())
             .setWakeMode(C.WAKE_MODE_NETWORK).build()
+        familyListening = FamilyListeningSession(accountApi, account, scope, player) { cancelSelection() }
         player.setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
         player.setHandleAudioBecomingNoisy(true)
         player.setPreloadConfiguration(ExoPlayer.PreloadConfiguration(5_000_000))
@@ -290,6 +293,7 @@ class PlaybackService : MediaSessionService() {
                     if (controller.packageName != packageName && !controller.isTrusted) return MediaSession.ConnectionResult.reject()
                     val commands = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon()
                     if (controller.packageName == packageName) {
+                        commands.add(SessionCommand(FAMILY_SESSION, Bundle.EMPTY))
                         commands.add(SessionCommand(SELECT, Bundle.EMPTY))
                         commands.add(SessionCommand(CANCEL_SELECTION, Bundle.EMPTY))
                         commands.add(SessionCommand(SHUFFLE_UPCOMING, Bundle.EMPTY))
@@ -300,6 +304,17 @@ class PlaybackService : MediaSessionService() {
                 }
                 override fun onCustomCommand(session: MediaSession, controller: MediaSession.ControllerInfo,
                     command: SessionCommand, args: Bundle): ListenableFuture<SessionResult> = when (command.customAction) {
+                    FAMILY_SESSION -> {
+                        val listening = familyListening.takeIf { controller.packageName == packageName }
+                        when (args.getString("action")) {
+                            "start" -> listening?.start()
+                            "join" -> listening?.join(args.getString("id").orEmpty())
+                            "leave" -> listening?.leave()
+                            "listen" -> listening?.toggleListening()
+                            "control" -> args.getString("command")?.let { listening?.control(JSONObject(it)) }
+                        }
+                        Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                    }
                     SELECT -> select(args)
                     CANCEL_SELECTION -> { cancelSelection(); Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS)) }
                     SHUFFLE_UPCOMING -> {
@@ -311,6 +326,21 @@ class PlaybackService : MediaSessionService() {
                     else -> super.onCustomCommand(session, controller, command, args)
                 }
                 override fun onPlayerCommandRequest(session: MediaSession, controller: MediaSession.ControllerInfo, command: Int): Int {
+                    if (FamilyListeningSession.state.value.guest && command in listOf(
+                            Player.COMMAND_PLAY_PAUSE, Player.COMMAND_STOP, Player.COMMAND_SEEK_TO_NEXT,
+                            Player.COMMAND_SEEK_TO_PREVIOUS, Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
+                            Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM, Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM,
+                            Player.COMMAND_CHANGE_MEDIA_ITEMS, Player.COMMAND_SET_MEDIA_ITEM, Player.COMMAND_SET_REPEAT_MODE,
+                            Player.COMMAND_SET_SHUFFLE_MODE)) {
+                        val action = when (command) {
+                            Player.COMMAND_PLAY_PAUSE -> "toggle"
+                            Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM -> "next"
+                            Player.COMMAND_SEEK_TO_PREVIOUS, Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> "previous"
+                            else -> null
+                        }
+                        action?.let { familyListening?.control(JSONObject().put("action", it)) }
+                        return SessionError.ERROR_PERMISSION_DENIED
+                    }
                     if (command in listOf(Player.COMMAND_PLAY_PAUSE, Player.COMMAND_STOP, Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
                         Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM, Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM,
                         Player.COMMAND_CHANGE_MEDIA_ITEMS, Player.COMMAND_SET_MEDIA_ITEM)) cancelSelection()
@@ -319,7 +349,7 @@ class PlaybackService : MediaSessionService() {
             }).build()
         player.addListener(object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
-                handlePlaybackFailure(error)
+                if (!FamilyListeningSession.state.value.guest) handlePlaybackFailure(error)
             }
 
             override fun onMediaItemTransition(item: MediaItem?, reason: Int) {
@@ -353,7 +383,7 @@ class PlaybackService : MediaSessionService() {
             }
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_ENDED) handler.post {
-                    if (player.playbackState == Player.STATE_ENDED) { recordProgress(); player.clearMediaItems() }
+                    if (player.playbackState == Player.STATE_ENDED && !FamilyListeningSession.state.value.guest) { recordProgress(); player.clearMediaItems() }
                 }
             }
             override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -405,6 +435,8 @@ class PlaybackService : MediaSessionService() {
 
     private fun releasePlayback() {
         val previous = session ?: return
+        familyListening?.close()
+        familyListening = null
         recordProgress()
         cancelSelection()
         normalizationJob?.cancel()

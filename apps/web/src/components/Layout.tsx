@@ -8,8 +8,10 @@ import {
   Radio,
   Search,
   Settings,
+  Users,
 } from "lucide-react";
 import { useGlobalPlayerHotkeys } from "@/hooks/useGlobalPlayerHotkeys";
+import { useFamilySessionStore } from "@/stores/familySessionStore";
 import { cn } from "@/lib/cn";
 import { hasActivePlayback, usePlayerStore } from "@/stores/playerStore";
 
@@ -72,6 +74,7 @@ function NavItem({
 export function Layout() {
   useGlobalPlayerHotkeys();
   const navigate = useNavigate();
+  const sessionActive = useFamilySessionStore((s) => s.session != null);
   const playbackActive = usePlayerStore((s) => hasActivePlayback(s));
 
   return (
@@ -105,6 +108,7 @@ export function Layout() {
                 live={link.to === "/player" ? playbackActive : undefined}
               />
             ))}
+            <NavItem to="/listening-sessions" label="Listening sessions" icon={Users} live={sessionActive} />
           </nav>
         </div>
 
@@ -135,6 +139,9 @@ export function Layout() {
             </button>
           </div>
           <div className="text-sm font-semibold text-text-secondary md:hidden">Tuneflow</div>
+          <div className="ml-auto md:hidden">
+            <NavItem to="/listening-sessions" label={sessionActive ? "Session active" : "Sessions"} icon={Users} live={sessionActive} />
+          </div>
         </header>
 
         <main className="flex-1 px-4 py-6 md:px-8 md:py-8">

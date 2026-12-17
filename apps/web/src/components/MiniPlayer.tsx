@@ -8,6 +8,7 @@ import { PlayerVolume } from "@/components/PlayerVolume";
 import { TrackThumb } from "@/components/TrackThumb";
 import { IconButton } from "@/components/ui/IconButton";
 import { cn } from "@/lib/cn";
+import { useFamilySessionStore } from "@/stores/familySessionStore";
 import { useAuthStore } from "@/stores/authStore";
 import { getQueueView, hasActivePlayback, usePlayerStore } from "@/stores/playerStore";
 import { usePlayerUiStore } from "@/stores/playerUiStore";
@@ -19,6 +20,8 @@ export function MiniPlayer() {
   const queueOpen = usePlayerUiStore((s) => s.queueDrawerOpen);
   const setQueueDrawerOpen = usePlayerUiStore((s) => s.setQueueDrawerOpen);
   const user = useAuthStore((s) => s.user);
+  const guest = useFamilySessionStore((s) => !!s.session && !s.hosting);
+  const muteSession = useFamilySessionStore((s) => s.listenHere);
   const current = usePlayerStore((s) => s.current);
   const media = usePlayerStore((s) => s.media);
   const isLoading = usePlayerStore((s) => s.isLoading);
@@ -40,7 +43,7 @@ export function MiniPlayer() {
 
   return (
     <>
-      <PlayerQueueDrawer open={queueOpen} onClose={() => setQueueDrawerOpen(false)} />
+      <PlayerQueueDrawer open={queueOpen && !guest} onClose={() => setQueueDrawerOpen(false)} />
       {error ? (
         <div
           className={cn(
@@ -71,7 +74,7 @@ export function MiniPlayer() {
       >
         {/* Left: meta */}
         <div className="flex min-w-0 items-center gap-3">
-          <Link to="/player" className="flex min-w-0 flex-1 items-center gap-3">
+          <Link to={guest ? "/listening-sessions" : "/player"} className="flex min-w-0 flex-1 items-center gap-3">
             {current ? (
               <>
                 <TrackThumb
@@ -102,8 +105,8 @@ export function MiniPlayer() {
 
         {/* Center: transport + progress */}
         <div className="flex flex-col items-center gap-1.5">
-          <PlayerTransport showQueueControls={Boolean(current)} />
-          {current ? (
+          {guest ? <Link className="rounded-full bg-highlight px-4 py-2 text-sm font-semibold" to="/listening-sessions">Session controls</Link> : <PlayerTransport showQueueControls={Boolean(current)} />}
+          {current && !guest ? (
             <div className="hidden w-full max-w-xl md:block">
               <PlayerProgress />
             </div>
@@ -112,14 +115,14 @@ export function MiniPlayer() {
 
         {/* Right: queue + volume (desktop) */}
         <div className="hidden items-center justify-end gap-2 md:flex">
-          {current ? (
+          {current && !guest ? (
             <Link to="/player#equalizer" title="Open equalizer">
               <IconButton label="Open equalizer" size="sm">
                 <SlidersHorizontal className="size-4" />
               </IconButton>
             </Link>
           ) : null}
-          {current && queue.length > 0 ? (
+          {!guest && current && queue.length > 0 ? (
             <IconButton
               label={`Open queue, ${upcomingCount} up next`}
               active={queueOpen}
@@ -136,21 +139,21 @@ export function MiniPlayer() {
             </IconButton>
           ) : null}
           <PlayerVolume compact />
-          <IconButton label="Stop" size="sm" onClick={() => stop()}>
+          <IconButton label={guest ? "Mute this device" : "Stop"} size="sm" onClick={() => guest ? muteSession() : stop()}>
             <X className="size-4" />
           </IconButton>
         </div>
 
         {/* Mobile extras */}
         <div className="flex items-center justify-end gap-1 md:hidden">
-          {current ? (
+          {current && !guest ? (
             <Link to="/player#equalizer" title="Open equalizer">
               <IconButton label="Open equalizer" size="sm">
                 <SlidersHorizontal className="size-4" />
               </IconButton>
             </Link>
           ) : null}
-          {current && queue.length > 0 ? (
+          {!guest && current && queue.length > 0 ? (
             <IconButton
               label={`Open queue, ${upcomingCount} up next`}
               size="sm"
@@ -159,7 +162,7 @@ export function MiniPlayer() {
               <ListMusic className="size-4" />
             </IconButton>
           ) : null}
-          <IconButton label="Stop" size="sm" onClick={() => stop()}>
+          <IconButton label={guest ? "Mute this device" : "Stop"} size="sm" onClick={() => guest ? muteSession() : stop()}>
             <X className="size-4" />
           </IconButton>
         </div>

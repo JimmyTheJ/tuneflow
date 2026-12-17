@@ -50,6 +50,34 @@ CREATE TABLE IF NOT EXISTS device_sessions (
   expires_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS family_listening_sessions (
+  id TEXT PRIMARY KEY NOT NULL,
+  household_id INTEGER NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  host_id INTEGER NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+  playback TEXT NOT NULL DEFAULT '{}',
+  updated_at_ms INTEGER NOT NULL DEFAULT 0,
+  expires_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS family_listening_sessions_household ON family_listening_sessions(household_id);
+
+CREATE TABLE IF NOT EXISTS family_listening_session_members (
+  session_id TEXT NOT NULL REFERENCES family_listening_sessions(id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at INTEGER NOT NULL,
+  UNIQUE(session_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS family_listening_session_commands (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL REFERENCES family_listening_sessions(id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  payload TEXT NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS family_listening_session_commands_session ON family_listening_session_commands(session_id, id);
+
 CREATE INDEX IF NOT EXISTS device_sessions_user ON device_sessions(user_id);
 CREATE INDEX IF NOT EXISTS device_sessions_expiry ON device_sessions(expires_at);
 

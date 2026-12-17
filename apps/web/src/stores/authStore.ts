@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { disconnectFamilySession } from "@/lib/familySessionCommands";
 import { api } from "@/lib/api";
 import { clearAccessToken, setAccessToken } from "@/lib/settings";
 import { useEqStore } from "@/stores/eqStore";
@@ -50,6 +51,7 @@ export const useAuthStore = create<AuthState>((set) => ({
   },
 
   logout: () => {
+    disconnectFamilySession();
     usePlayerStore.getState().stop();
     useEqStore.getState().reset();
     clearAccessToken();

@@ -5,6 +5,7 @@ pub mod error;
 pub mod extras;
 pub mod jellyfin;
 pub mod library;
+mod listening_sessions;
 pub mod management;
 pub mod media;
 mod normalization;
@@ -240,6 +241,10 @@ async fn dispatch(
         .into_response());
     }
     let user = auth::authenticate(&s, &h, &q, path).await?;
+    if path == "listening-sessions" || path.starts_with("listening-sessions/") {
+        let value = listening_sessions::handle(&s, &user, path, &method, b).await?;
+        return Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(value)).into_response());
+    }
     if path.starts_with("music/audio/")
         || path.starts_with("music/video/")
         || path.starts_with("library/images/")
